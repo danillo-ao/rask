@@ -1,4 +1,4 @@
-//! SPEC-0005: CPU profiler, ponta a ponta contra um Metro falso.
+//! SPEC-0005 e SPEC-0047: CPU profiler e o período padrão, ponta a ponta contra um Metro falso.
 mod support;
 
 use rask::contexts::cpu_profiler::application::CpuProfilerService;
@@ -33,6 +33,10 @@ fn profile() -> Value {
 }
 
 async fn rig(max: Duration, profile: Value, sampling_interval: bool) -> Rig {
+    rig_from(max, profile, sampling_interval, SamplingPeriod::default()).await
+}
+
+async fn rig_from(max: Duration, profile: Value, sampling_interval: bool, default: SamplingPeriod) -> Rig {
     let (metro, bus) = (FakeMetro::start().await, EventBus::default());
     metro.set_custom(move |m, _| match m {
         "Profiler.stop" => Some(Ok(json!({"profile": profile.clone()}))),
@@ -41,7 +45,7 @@ async fn rig(max: Duration, profile: Value, sampling_interval: bool) -> Rig {
     });
     let sessions = support::sessions(&metro, &bus);
     let channels: Arc<dyn CdpChannels> = sessions.clone();
-    let cpu = CpuProfilerService::new(Arc::new(CdpCpuGateway::new(channels)), bus, max);
+    let cpu = CpuProfilerService::new(Arc::new(CdpCpuGateway::new(channels)), bus, max, default);
     cpu.start();
     let id = support::connect(&metro, &sessions).await;
     Rig { metro, sessions, cpu, id }
@@ -130,4 +134,52 @@ async fn spec_0005_ca_10_an_engine_without_a_sampling_interval_still_records() {
     record(&r).await;
     r.cpu.stop_recording(&r.id).await;
     assert_eq!(r.cpu.view(&r.id).state, RecordingState::Ready);
+}
+
+#[tokio::test]
+async fn spec_0047_ca_02_a_new_session_records_at_the_default_period() {
+    let r = rig_from(Duration::from_secs(60), profile(), true, SamplingPeriod::High).await;
+    assert_eq!(r.cpu.view(&r.id).period, SamplingPeriod::High);
+    record(&r).await;
+    assert_eq!(r.metro.calls_of("Profiler.setSamplingInterval")[0]["interval"], 50);
+}
+
+#[tokio::test]
+async fn spec_0047_ca_03_a_new_default_reaches_only_sessions_that_come_later() {
+    let r = rig(Duration::from_secs(60), profile(), true).await;
+    assert_eq!(r.cpu.view(&r.id).period, SamplingPeriod::Medium);
+    r.cpu.set_default_period(SamplingPeriod::Low);
+    assert_eq!(r.cpu.view(&r.id).period, SamplingPeriod::Medium);
+    r.metro.set_pages(vec![r.metro.page("p1", "App"), r.metro.page("p2", "Outro")]);
+    wait_until("second session", || async {
+        r.sessions
+            .current()
+            .sessions
+            .iter()
+            .filter(|s| s.status == rask::contexts::session::application::SessionStatus::Connected)
+            .count()
+            == 2
+    })
+    .await;
+    let later = r.sessions.current().sessions.into_iter().find(|s| s.id != r.id).unwrap().id;
+    wait_until("cpu of the later session", || async { r.cpu.view(&later).period == SamplingPeriod::Low }).await;
+    assert_eq!(r.cpu.view(&r.id).period, SamplingPeriod::Medium);
+}
+
+#[tokio::test]
+async fn spec_0047_ca_04_the_cpu_tab_selector_leaves_the_default_and_the_file_alone() {
+    let dir = std::env::temp_dir().join(format!("rask-cpu-default-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("preferences.json");
+    let content = r#"{"cpu": {"sampling_period": "low"}}"#;
+    std::fs::write(&path, content).unwrap();
+    let prefs = rask::shared_kernel::Preferences::new(path.clone());
+    let default = rask::contexts::cpu_profiler::presentation::saved_period(Some(&prefs));
+    let r = rig_from(Duration::from_secs(60), profile(), true, default).await;
+    r.cpu.set_period(&r.id, SamplingPeriod::High).unwrap();
+    assert_eq!(r.cpu.view(&r.id).period, SamplingPeriod::High);
+    assert_eq!(r.cpu.default_period(), SamplingPeriod::Low);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    let _ = std::fs::remove_dir_all(&dir);
 }

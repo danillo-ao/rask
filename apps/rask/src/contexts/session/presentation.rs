@@ -1,8 +1,8 @@
-//! Barra lateral de sessões (SPEC-0002 seção 8), o recolhimento do menu lateral (SPEC-0039) e o
-//! seletor flutuante de apps (SPEC-0040).
+//! Barra lateral de sessões (SPEC-0002 seção 8), o recolhimento do menu lateral (SPEC-0039), o
+//! seletor flutuante de apps (SPEC-0040) e os blocos Metro e Interface da aba Configurações (SPEC-0044).
 use super::application::{MetroStatus, SessionStatus, SessionView, SessionsSnapshot};
-use super::domain::SessionTarget;
-use crate::shared_kernel::{Preferences, SessionId, theme};
+use super::domain::{METRO_HOST, MetroPort, SessionTarget};
+use crate::shared_kernel::{Preferences, SessionId, save_preference, theme};
 use eframe::egui;
 use eframe::egui::emath::TSTransform;
 
@@ -89,17 +89,134 @@ impl Sidebar {
 
     /// Flips the mode at once; a failed write only means the choice is not kept (SPEC-0039 CA-05).
     pub fn toggle(&mut self, now: f64) {
-        self.picker.close(); // anchored to a footer that is about to change (SPEC-0040 CA-11)
-        self.from = self.progress(now);
-        self.since = now;
-        self.mode = match self.mode {
+        let other = match self.mode {
             SidebarMode::Expanded => SidebarMode::Collapsed,
             SidebarMode::Collapsed => SidebarMode::Expanded,
         };
-        if let Some(prefs) = &self.prefs {
-            let _ = prefs.set(SidebarMode::SECTION, SidebarMode::KEY, self.mode.as_str());
-        }
+        let _ = self.set_mode(other, now);
     }
+
+    /// Moves to `mode` with the width animation and keeps it; the error says why it could not be
+    /// kept, and the mode changes anyway (SPEC-0044 CA-09 and CA-10). The current mode changes nothing.
+    pub fn set_mode(&mut self, mode: SidebarMode, now: f64) -> Result<(), String> {
+        if mode == self.mode {
+            return Ok(());
+        }
+        self.picker.close(); // anchored to a footer that is about to change (SPEC-0040 CA-11)
+        self.from = self.progress(now);
+        self.since = now;
+        self.mode = mode;
+        save_preference(self.prefs.as_ref(), SidebarMode::SECTION, SidebarMode::KEY, mode.as_str())
+    }
+}
+
+const PORT_SECTION: &str = "metro";
+const PORT_KEY: &str = "port";
+pub const PORT_BODY: &str =
+    "Onde o Metro escuta. Use a mesma porta passada em --port, como em npx react-native start --port 8082.";
+pub const PORT_INVALID: &str = "Porta inválida: use um número de 1 a 65535.";
+pub const PORT_WARNING: &str = "Trocar a porta encerra as sessões conectadas.";
+const SIDEBAR_CHOICES: [&str; 2] = ["Expandido", "Recolhido"];
+
+/// The saved port of Metro; anything missing or not a port is 8081, silently (SPEC-0044 section 7).
+pub fn saved_port(prefs: Option<&Preferences>) -> MetroPort {
+    prefs.and_then(|p| p.get(PORT_SECTION, PORT_KEY)).and_then(|t| MetroPort::parse(&t)).unwrap_or_default()
+}
+
+pub fn save_port(prefs: Option<&Preferences>, port: MetroPort) -> Result<(), String> {
+    save_preference(prefs, PORT_SECTION, PORT_KEY, &port.to_string())
+}
+
+/// `localhost:<port>`, as the status lines name where Metro is looked for.
+pub fn metro_address(port: MetroPort) -> String {
+    format!("{METRO_HOST}:{port}")
+}
+
+/// The warning under the port, while changing it would end connected sessions (SPEC-0044 CA-07).
+pub fn port_warning(snap: &SessionsSnapshot) -> Option<&'static str> {
+    snap.sessions.iter().any(|s| s.status == SessionStatus::Connected).then_some(PORT_WARNING)
+}
+
+/// The port field: its text while the user edits it, and whether the last confirmed text was refused.
+#[derive(Default)]
+pub struct PortField {
+    text: String,
+    editing: bool,
+    invalid: bool,
+}
+
+impl PortField {
+    /// The field was confirmed (Enter, focus moved away) or, with `escape`, abandoned. Returns the
+    /// port to look for Metro on; a refused text stays in the field until corrected (SPEC-0044 CA-06).
+    pub fn confirm(&mut self, current: MetroPort, escape: bool) -> Option<MetroPort> {
+        let port = if escape { Some(current) } else { MetroPort::parse(&self.text) };
+        self.invalid = port.is_none();
+        if let Some(p) = port {
+            self.text = p.to_string();
+        }
+        port.filter(|_| !escape)
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn is_invalid(&self) -> bool {
+        self.invalid
+    }
+}
+
+/// The "Metro" block of Configurações (SPEC-0044 section 8). Returns the port the user confirmed.
+pub fn metro_block(ui: &mut egui::Ui, snap: &SessionsSnapshot, field: &mut PortField) -> Option<MetroPort> {
+    if !field.editing && !field.invalid {
+        field.text = snap.port.to_string();
+    }
+    theme::settings_block(ui, "Metro", |ui| {
+        let (confirmed, _) = theme::setting_row(
+            ui,
+            "Porta",
+            PORT_BODY,
+            |ui| {
+                let prefix = format!("{METRO_HOST}:");
+                let r = theme::prefixed_field(ui, &prefix, &mut field.text, 48.0, field.invalid, "Porta do Metro");
+                let mut confirmed = None;
+                if r.lost_focus() {
+                    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    confirmed = field.confirm(snap.port, escape);
+                }
+                field.editing = r.has_focus();
+                (confirmed, field.invalid)
+            },
+            |ui, &(_, invalid)| {
+                ui.add_space(6.0);
+                metro_status(ui, snap.metro, &metro_address(snap.port));
+                if invalid {
+                    theme::notice(ui, PORT_INVALID, theme::RED);
+                }
+                if let Some(warning) = port_warning(snap) {
+                    theme::notice(ui, warning, theme::WARN);
+                }
+            },
+        );
+        confirmed
+    })
+}
+
+/// The "Interface" block of Configurações: the sidebar's mode, the same one its button flips.
+pub fn interface_block(ui: &mut egui::Ui, mode: SidebarMode) -> Option<SidebarMode> {
+    theme::settings_block(ui, "Interface", |ui| {
+        theme::setting_row(
+            ui,
+            "Menu lateral",
+            "Recolhido mostra só os ícones.",
+            |ui| {
+                let selected = usize::from(mode == SidebarMode::Collapsed);
+                theme::segmented(ui, &SIDEBAR_CHOICES, selected)
+                    .map(|i| if i == 0 { SidebarMode::Expanded } else { SidebarMode::Collapsed })
+            },
+            |_, _| {},
+        )
+    })
 }
 
 /// The collapse toggle, an icon whose arrow points where the sidebar goes. True when pressed.
@@ -818,6 +935,81 @@ mod tests {
     }
 
     #[test]
+    fn spec_0044_ca_02_without_a_valid_saved_port_metro_is_on_8081() {
+        assert_eq!(saved_port(None), MetroPort::DEFAULT);
+        for (name, content) in [
+            ("p-none", None),
+            ("p-json", Some("{not json")),
+            ("p-missing", Some(r#"{"sidebar": {"mode": "collapsed"}}"#)),
+            ("p-text", Some(r#"{"metro": {"port": "abc"}}"#)),
+            ("p-zero", Some(r#"{"metro": {"port": "0"}}"#)),
+        ] {
+            let (prefs, _) = prefs_with(name, content);
+            assert_eq!(saved_port(Some(&prefs)), MetroPort::DEFAULT, "{name}");
+        }
+        let (prefs, _) = prefs_with("p-8082", Some(r#"{"metro": {"port": "8082"}}"#));
+        assert_eq!(saved_port(Some(&prefs)).get(), 8082);
+    }
+
+    #[test]
+    fn spec_0044_ca_03_saving_the_port_keeps_the_other_fields() {
+        let (prefs, path) = prefs_with("p-save", Some(r#"{"sidebar": {"mode": "collapsed"}}"#));
+        save_port(Some(&prefs), MetroPort::new(8082).unwrap()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["metro"]["port"], "8082");
+        assert_eq!(doc["sidebar"]["mode"], "collapsed");
+    }
+
+    #[test]
+    fn spec_0044_ca_06_an_invalid_port_is_refused_and_escape_brings_back_the_current_one() {
+        let current = MetroPort::DEFAULT;
+        let mut field = PortField { text: "80a".into(), ..PortField::default() };
+        assert_eq!(field.confirm(current, false), None);
+        assert!(field.is_invalid());
+        assert_eq!(field.text(), "80a", "the typed text stays until corrected");
+        assert_eq!(PORT_INVALID, "Porta inválida: use um número de 1 a 65535.");
+        assert_eq!(field.confirm(current, true), None);
+        assert!(!field.is_invalid());
+        assert_eq!(field.text(), "8081");
+        field.text = " 8082 ".into();
+        assert_eq!(field.confirm(current, false), MetroPort::new(8082));
+        assert_eq!((field.text(), field.is_invalid()), ("8082", false));
+    }
+
+    #[test]
+    fn spec_0044_ca_07_the_port_warns_only_with_connected_sessions() {
+        let mut snap = SessionsSnapshot { sessions: vec![view(None)], ..SessionsSnapshot::default() };
+        assert_eq!(port_warning(&snap), Some("Trocar a porta encerra as sessões conectadas."));
+        snap.sessions[0].status = SessionStatus::AwaitingConsent;
+        assert_eq!(port_warning(&snap), None);
+        assert_eq!(port_warning(&SessionsSnapshot::default()), None);
+    }
+
+    #[test]
+    fn spec_0044_ca_08_status_lines_name_the_port_in_force() {
+        let at = metro_address(MetroPort::new(8082).unwrap());
+        assert_eq!(metro_status_text(MetroStatus::Unknown, &at), "Procurando o Metro em localhost:8082");
+        assert_eq!(metro_status_text(MetroStatus::Reachable, &at), "Metro em localhost:8082");
+        assert_eq!(metro_status_text(MetroStatus::Unreachable, &at), "Metro não encontrado em localhost:8082");
+    }
+
+    #[test]
+    fn spec_0044_ca_09_the_settings_and_the_button_change_the_same_mode() {
+        let (prefs, path) = prefs_with("ca09-settings", None);
+        let mut sidebar = Sidebar::new(Some(prefs));
+        sidebar.set_mode(SidebarMode::Collapsed, 1.0).unwrap();
+        assert_eq!(sidebar.mode(), SidebarMode::Collapsed);
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["sidebar"]["mode"], "collapsed");
+        sidebar.toggle(2.0);
+        assert_eq!(sidebar.mode(), SidebarMode::Expanded, "the tab draws what the button left");
+        let failing = Preferences::new("/dev/null/rask/preferences.json".into());
+        let mut sidebar = Sidebar::new(Some(failing));
+        assert!(sidebar.set_mode(SidebarMode::Collapsed, 1.0).is_err());
+        assert_eq!(sidebar.mode(), SidebarMode::Collapsed, "the choice holds for this run");
+    }
+
+    #[test]
     fn spec_0039_ca_06_width_follows_the_progress_and_icons_only_wait_for_the_end() {
         assert_eq!(sidebar_width(0.0), 224.0);
         assert_eq!(sidebar_width(1.0), 56.0);
@@ -859,7 +1051,12 @@ mod tests {
     }
 
     fn snap(sessions: Vec<SessionView>, active: Option<&str>) -> SessionsSnapshot {
-        SessionsSnapshot { sessions, active_id: active.map(|a| SessionId(a.into())), metro: MetroStatus::Reachable }
+        SessionsSnapshot {
+            sessions,
+            active_id: active.map(|a| SessionId(a.into())),
+            metro: MetroStatus::Reachable,
+            ..Default::default()
+        }
     }
 
     /// financee (active), app_pedidos and loja, all connected.

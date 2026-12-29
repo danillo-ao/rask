@@ -1,8 +1,8 @@
-//! SPEC-0035: busca e instalação da versão nova, com portas falsas e com as ferramentas do macOS
-//! trocadas por scripts num diretório temporário.
+//! SPEC-0035 e SPEC-0045: busca e instalação da versão nova e o modo de atualização, com portas falsas
+//! e com as ferramentas do macOS trocadas por scripts num diretório temporário.
 use async_trait::async_trait;
 use rask::contexts::update::application::{Installer, ReleaseFeed, UpdateService};
-use rask::contexts::update::domain::{AppVersion, NOT_IN_APP, PublishedRelease, TRANSLOCATED, UpdateState};
+use rask::contexts::update::domain::{AppVersion, NOT_IN_APP, PublishedRelease, TRANSLOCATED, UpdateMode, UpdateState};
 use rask::contexts::update::infrastructure::{
     BundleInstaller, GithubReleaseFeed, NO_CONNECTION, SHA_MISMATCH, SIGNATURE_MISMATCH, swap_bundle,
 };
@@ -46,6 +46,7 @@ struct FakeInstaller {
     writable: bool,
     installs: Mutex<Vec<(PathBuf, PublishedRelease)>>,
     gate: Option<Arc<Notify>>,
+    failure: Option<String>,
 }
 
 #[async_trait]
@@ -58,7 +59,7 @@ impl Installer for FakeInstaller {
         if let Some(g) = &self.gate {
             g.notified().await;
         }
-        Ok(())
+        self.failure.clone().map_or(Ok(()), Err)
     }
     fn restart(&self, _bundle: &Path) -> Result<(), String> {
         Ok(())
@@ -84,10 +85,23 @@ impl Rig {
 }
 
 fn rig(exe: &str, writable: bool, answer: Result<PublishedRelease, String>, gates: (bool, bool)) -> Rig {
+    rig_in(UpdateMode::Automatic, exe, writable, answer, gates, None)
+}
+
+fn rig_in(
+    mode: UpdateMode,
+    exe: &str,
+    writable: bool,
+    answer: Result<PublishedRelease, String>,
+    gates: (bool, bool),
+    failure: Option<&str>,
+) -> Rig {
     let gate = |on: bool| on.then(|| Arc::new(Notify::new()));
     let feed = Arc::new(FakeFeed { calls: AtomicUsize::new(0), answer, gate: gate(gates.0) });
-    let installer = Arc::new(FakeInstaller { writable, installs: Mutex::default(), gate: gate(gates.1) });
-    let svc = UpdateService::new(feed.clone(), installer.clone(), Arc::new(SystemClock), RUNNING, Path::new(exe));
+    let failure = failure.map(str::to_string);
+    let installer = Arc::new(FakeInstaller { writable, installs: Mutex::default(), gate: gate(gates.1), failure });
+    let clock = Arc::new(SystemClock);
+    let svc = UpdateService::new(feed.clone(), installer.clone(), clock, RUNNING, Path::new(exe), mode);
     Rig { svc, feed, installer }
 }
 
@@ -336,4 +350,82 @@ async fn spec_0035_ca_03_feed_reads_the_answer_and_its_status() {
     let offline = feed_with("echo 'Could not resolve host' >&2; exit 6").latest().await;
     assert_eq!(offline, Err(NO_CONNECTION.to_string()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const V020: AppVersion = AppVersion { major: 0, minor: 2, patch: 0 };
+
+#[tokio::test]
+async fn spec_0045_ca_02_manual_never_calls_the_feed_on_open() {
+    let r = rig_in(UpdateMode::Manual, EXE, true, Ok(release(0, 2, 0)), (false, false), None);
+    r.svc.start();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(r.feed_calls(), 0);
+    assert_eq!(r.state(), UpdateState::Idle);
+    assert_eq!(r.svc.view().mode, UpdateMode::Manual);
+}
+
+#[tokio::test]
+async fn spec_0045_ca_03_ask_first_checks_on_open_and_waits() {
+    let r = rig_in(UpdateMode::AskFirst, EXE, true, Ok(release(0, 2, 0)), (false, false), None);
+    r.svc.start();
+    settle("available", || matches!(r.state(), UpdateState::Available { .. })).await;
+    assert_eq!(r.state(), UpdateState::Available { release: release(0, 2, 0) });
+    assert_eq!((r.feed_calls(), r.installs()), (1, 0));
+    assert_eq!(about::status_line(&r.state()), "Versão 0.2.0 disponível.");
+    assert_eq!(about::button(&r.state()), Some(Button::Install(V020)));
+    assert_eq!(about::nav_badge(&r.state()), Some(about::NAV_AVAILABLE));
+}
+
+#[tokio::test]
+async fn spec_0045_ca_04_manual_check_on_click_waits_for_the_install() {
+    let r = rig_in(UpdateMode::Manual, EXE, true, Ok(release(0, 2, 0)), (false, false), None);
+    r.svc.check();
+    settle("available", || matches!(r.state(), UpdateState::Available { .. })).await;
+    assert_eq!(r.installs(), 0);
+}
+
+#[tokio::test]
+async fn spec_0045_ca_05_install_takes_the_waiting_release() {
+    let r = rig_in(UpdateMode::AskFirst, EXE, true, Ok(release(0, 2, 0)), (false, false), None);
+    r.svc.check();
+    settle("available", || matches!(r.state(), UpdateState::Available { .. })).await;
+    r.svc.install();
+    settle("ready", || r.state() == UpdateState::ReadyToRestart { version: V020 }).await;
+    let installs = r.installer.installs.lock().unwrap().clone();
+    assert_eq!(installs, [(PathBuf::from("/Applications/Rask.app"), release(0, 2, 0))]);
+
+    let r = rig_in(UpdateMode::AskFirst, EXE, true, Ok(release(0, 2, 0)), (false, false), Some("disco cheio"));
+    r.svc.check();
+    settle("available", || matches!(r.state(), UpdateState::Available { .. })).await;
+    r.svc.install();
+    settle("failed", || matches!(r.state(), UpdateState::Failed { .. })).await;
+    assert!(matches!(r.state(), UpdateState::Failed { reason, .. } if reason == "disco cheio"));
+}
+
+#[tokio::test]
+async fn spec_0045_ca_06_automatic_installs_what_the_check_on_open_finds() {
+    let r = rig_in(UpdateMode::Automatic, EXE, true, Ok(release(0, 2, 0)), (false, false), None);
+    r.svc.start();
+    settle("ready", || r.state() == UpdateState::ReadyToRestart { version: V020 }).await;
+    assert_eq!(r.installs(), 1);
+}
+
+#[tokio::test]
+async fn spec_0045_ca_07_changing_the_mode_counts_only_at_the_end_of_a_check() {
+    let r = rig_in(UpdateMode::AskFirst, EXE, true, Ok(release(0, 2, 0)), (true, false), None);
+    r.svc.check();
+    settle("checking", || r.feed_calls() == 1).await;
+    assert_eq!(r.state(), UpdateState::Checking);
+    r.svc.set_mode(UpdateMode::Automatic);
+    r.feed.gate.as_ref().unwrap().notify_one();
+    settle("ready", || r.state() == UpdateState::ReadyToRestart { version: V020 }).await;
+    assert_eq!(r.installs(), 1);
+
+    let r = rig_in(UpdateMode::AskFirst, EXE, true, Ok(release(0, 2, 0)), (false, false), None);
+    r.svc.check();
+    settle("available", || matches!(r.state(), UpdateState::Available { .. })).await;
+    r.svc.set_mode(UpdateMode::Automatic);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(matches!(r.state(), UpdateState::Available { .. }));
+    assert_eq!(r.installs(), 0);
 }

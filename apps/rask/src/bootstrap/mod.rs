@@ -4,7 +4,7 @@ use crate::contexts::console::infrastructure::CdpConsoleGateway;
 use crate::contexts::console::presentation::ConsolePanel;
 use crate::contexts::cpu_profiler::application::{CpuProfilerService, MAX_RECORDING};
 use crate::contexts::cpu_profiler::infrastructure::CdpCpuGateway;
-use crate::contexts::cpu_profiler::presentation::CpuPanel;
+use crate::contexts::cpu_profiler::presentation::{self as cpu_ui, CpuPanel};
 use crate::contexts::memory::application::{MemoryService, POLL_INTERVAL as MEMORY_POLL_INTERVAL};
 use crate::contexts::memory::infrastructure::CdpMemoryGateway;
 use crate::contexts::memory::presentation::MemoryPanel;
@@ -12,7 +12,7 @@ use crate::contexts::network::application::{NetworkService, POLL_INTERVAL};
 use crate::contexts::network::infrastructure::CdpNetworkGateway;
 use crate::contexts::network::presentation::NetworkPanel;
 use crate::contexts::session::application::{CdpChannels, DISCOVERY_INTERVAL, SessionService, SessionsSnapshot};
-use crate::contexts::session::infrastructure::{METRO_HOST, METRO_PORT, MetroClient};
+use crate::contexts::session::infrastructure::MetroClient;
 use crate::contexts::session::presentation as session_ui;
 use crate::contexts::session::public::SessionStatus;
 use crate::contexts::update::application::UpdateService;
@@ -36,11 +36,16 @@ struct Services {
     update: Arc<UpdateService>,
 }
 
-/// Wires every context to the bus and starts looking for Metro.
-fn compose() -> Services {
+/// Wires every context to the bus and starts looking for Metro, with the choices kept in `prefs`.
+fn compose(prefs: Option<&Preferences>) -> Services {
     let bus = EventBus::default();
-    let sessions =
-        SessionService::new(Arc::new(MetroClient::default()), bus.clone(), HANDSHAKE_TIMEOUT, DISCOVERY_INTERVAL);
+    let sessions = SessionService::new(
+        Arc::new(MetroClient::default()),
+        bus.clone(),
+        HANDSHAKE_TIMEOUT,
+        DISCOVERY_INTERVAL,
+        session_ui::saved_port(prefs),
+    );
     let channels: Arc<dyn CdpChannels> = sessions.clone();
     let console = ConsoleService::new(
         Arc::new(CdpConsoleGateway::new(channels.clone())),
@@ -54,7 +59,12 @@ fn compose() -> Services {
         bus.clone(),
         POLL_INTERVAL,
     );
-    let cpu = CpuProfilerService::new(Arc::new(CdpCpuGateway::new(channels.clone())), bus.clone(), MAX_RECORDING);
+    let cpu = CpuProfilerService::new(
+        Arc::new(CdpCpuGateway::new(channels.clone())),
+        bus.clone(),
+        MAX_RECORDING,
+        cpu_ui::saved_period(prefs),
+    );
     let memory = MemoryService::new(Arc::new(CdpMemoryGateway::new(channels)), bus, MEMORY_POLL_INTERVAL);
     // A Cargo version that is not MAJOR.MINOR.PATCH fails the SPEC-0035 CA-14 test first.
     let running = AppVersion::parse(env!("CARGO_PKG_VERSION")).expect("CARGO_PKG_VERSION is MAJOR.MINOR.PATCH");
@@ -65,6 +75,7 @@ fn compose() -> Services {
         Arc::new(SystemClock),
         running,
         &exe,
+        about_ui::saved_mode(prefs),
     );
     // Subscribers first, so no event of the first discovered app is missed.
     console.start();
@@ -82,6 +93,7 @@ enum Tab {
     Network,
     Cpu,
     Memory,
+    Settings,
     About,
 }
 
@@ -93,19 +105,40 @@ struct RaskApp {
     cpu: CpuPanel,
     memory: MemoryPanel,
     sidebar: session_ui::Sidebar,
+    /// Where Configurações keeps the choices that live in no panel (SPEC-0044).
+    prefs: Option<Preferences>,
+    port: session_ui::PortField,
+    /// Why the last choice made in Configurações could not be kept, until one is (SPEC-0044 CA-10).
+    unsaved: Option<String>,
 }
 
 impl Tab {
     /// In groups: what the app prints and asks for, its performance, Rask itself.
-    const ALL: [(Tab, &'static str, theme::Icon); 5] = [
+    const ALL: [(Tab, &'static str, theme::Icon); 6] = [
         (Tab::Console, "Debug console", theme::Icon::Terminal),
         (Tab::Network, "Requisições", theme::Icon::Network),
         (Tab::Cpu, "CPU", theme::Icon::Cpu),
         (Tab::Memory, "Memória", theme::Icon::Memory),
+        (Tab::Settings, "Configurações", theme::Icon::Settings),
         (Tab::About, "Sobre", theme::Icon::Info),
     ];
     /// Index of the first destination of each group after the first.
     const GROUP_STARTS: [usize; 2] = [2, 4];
+
+    /// Configurações and Sobre are about Rask itself and open without any session.
+    fn needs_session(&self) -> bool {
+        !matches!(self, Tab::Settings | Tab::About)
+    }
+}
+
+/// The line on top of Configurações while a choice could not be kept (SPEC-0044 section 8).
+fn unsaved_text(reason: &str) -> String {
+    format!("Não foi possível gravar as configurações: {reason}. As escolhas valem até fechar o Rask.")
+}
+
+/// Keeps the reason of a failed write, and clears it once a write succeeds.
+fn record_save(unsaved: &mut Option<String>, result: Result<(), String>) {
+    *unsaved = result.err();
 }
 
 impl RaskApp {
@@ -165,7 +198,7 @@ impl RaskApp {
                     brand.label(theme::small("debug tool"));
                 }
             });
-        let restart_pending = about_ui::needs_restart(&self.svc.update.view().state);
+        let about_badge = about_ui::nav_badge(&self.svc.update.view().state);
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 12)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -177,12 +210,46 @@ impl RaskApp {
                         ui.painter().hline(x, y, egui::Stroke::new(1.0_f32, theme::BORDER));
                         ui.add_space(8.0);
                     }
-                    let badge = (tab == Tab::About && restart_pending).then_some(about_ui::NAV_HINT);
+                    let badge = if tab == Tab::About { about_badge } else { None };
                     if theme::nav_item(ui, icon, label, self.tab == tab, badge, collapse) {
                         self.tab = tab;
                     }
                 }
             });
+        });
+    }
+
+    /// The Configurações tab (SPEC-0044 section 8): one block per subject, each drawn by its context.
+    fn settings(&mut self, ui: &mut egui::Ui, snap: &SessionsSnapshot, now: f64) {
+        theme::reading_column(ui, |ui| {
+            if let Some(reason) = &self.unsaved {
+                theme::notice(ui, &unsaved_text(reason), theme::WARN);
+                ui.add_space(16.0);
+            }
+            if let Some(port) = session_ui::metro_block(ui, snap, &mut self.port) {
+                // The port holds for this run even when it cannot be kept.
+                if self.svc.sessions.set_port(port) {
+                    record_save(&mut self.unsaved, session_ui::save_port(self.prefs.as_ref(), port));
+                }
+            }
+            ui.add_space(24.0);
+            if let Some(mode) = session_ui::interface_block(ui, self.sidebar.mode()) {
+                record_save(&mut self.unsaved, self.sidebar.set_mode(mode, now));
+            }
+            ui.add_space(24.0);
+            if let Some(saved) = self.network.settings(ui) {
+                record_save(&mut self.unsaved, saved);
+            }
+            ui.add_space(24.0);
+            if let Some(period) = cpu_ui::settings_block(ui, self.svc.cpu.default_period()) {
+                self.svc.cpu.set_default_period(period);
+                record_save(&mut self.unsaved, cpu_ui::save_period(self.prefs.as_ref(), period));
+            }
+            ui.add_space(24.0);
+            if let Some(mode) = about_ui::settings_block(ui, self.svc.update.view().mode) {
+                self.svc.update.set_mode(mode);
+                record_save(&mut self.unsaved, about_ui::save_mode(self.prefs.as_ref(), mode));
+            }
         });
     }
 }
@@ -209,7 +276,7 @@ impl eframe::App for RaskApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
-                    session_ui::metro_status(ui, snap.metro, &format!("{METRO_HOST}:{METRO_PORT}"));
+                    session_ui::metro_status(ui, snap.metro, &session_ui::metro_address(snap.port));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let target = active.map(|s| &s.target);
                         let versions = session_ui::versions_line(env!("CARGO_PKG_VERSION"), target);
@@ -241,11 +308,15 @@ impl eframe::App for RaskApp {
                 });
             });
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ctx, |ui| {
+            if self.tab == Tab::Settings {
+                return self.settings(ui, &snap, now);
+            }
             if self.tab == Tab::About {
                 // Works without a session (SPEC-0035).
                 let connected = snap.sessions.iter().any(|s| s.status == SessionStatus::Connected);
                 match about_ui::show(ui, &self.svc.update.view(), connected) {
                     Some(about_ui::AboutAction::Check) => self.svc.update.check(),
+                    Some(about_ui::AboutAction::Install) => self.svc.update.install(),
                     Some(about_ui::AboutAction::Restart) => match self.svc.update.restart() {
                         Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close), // `on_exit` still runs
                         Err(e) => eprintln!("Rask não conseguiu agendar o reinício: {e}"),
@@ -254,6 +325,7 @@ impl eframe::App for RaskApp {
                 }
                 return;
             }
+            debug_assert!(self.tab.needs_session());
             let Some(id) = snap.active_id.as_ref() else {
                 return session_ui::empty(ui);
             };
@@ -262,7 +334,7 @@ impl eframe::App for RaskApp {
                 Tab::Network => self.network.show(ui, &self.svc.network, Some(id)),
                 Tab::Cpu => self.cpu.show(ui, &self.svc.cpu, id),
                 Tab::Memory => self.memory.show(ui, &self.svc.memory, id),
-                Tab::About => {}
+                Tab::Settings | Tab::About => {}
             }
         });
     }
@@ -279,7 +351,8 @@ impl eframe::App for RaskApp {
 pub fn run() -> eframe::Result {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let _guard = rt.enter(); // panels call `tokio::spawn` from the UI thread
-    let svc = compose();
+    let prefs = data_dir().map(|d| Preferences::new(d.join("preferences.json")));
+    let svc = compose(prefs.as_ref());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rask")
@@ -293,16 +366,56 @@ pub fn run() -> eframe::Result {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            let prefs = || data_dir().map(|d| Preferences::new(d.join("preferences.json")));
             Ok(Box::new(RaskApp {
                 svc,
                 tab: Tab::Console,
                 console: ConsolePanel::default(),
-                network: NetworkPanel::new(prefs()),
+                network: NetworkPanel::new(prefs.clone()),
                 cpu: CpuPanel::default(),
                 memory: MemoryPanel::default(),
-                sidebar: session_ui::Sidebar::new(prefs()),
+                sidebar: session_ui::Sidebar::new(prefs.clone()),
+                prefs,
+                port: session_ui::PortField::default(),
+                unsaved: None,
             }))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_0044_ca_10_a_failed_write_is_told_until_one_succeeds() {
+        let mut unsaved = None;
+        let failing = Preferences::new("/dev/null/rask/preferences.json".into());
+        let port = crate::contexts::session::public::MetroPort::new(8082).unwrap();
+        record_save(&mut unsaved, session_ui::save_port(Some(&failing), port));
+        let reason = unsaved.clone().expect("the failure is kept");
+        assert_eq!(
+            unsaved_text(&reason),
+            format!("Não foi possível gravar as configurações: {reason}. As escolhas valem até fechar o Rask.")
+        );
+        record_save(&mut unsaved, session_ui::save_port(None, port));
+        assert_eq!(unsaved.as_deref(), Some("sem pasta pessoal"));
+        let dir = std::env::temp_dir().join(format!("rask-unsaved-{}", std::process::id()));
+        let ok = Preferences::new(dir.join("preferences.json"));
+        record_save(&mut unsaved, session_ui::save_port(Some(&ok), port));
+        assert_eq!(unsaved, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec_0044_ca_11_settings_sit_in_the_last_group_before_about_and_need_no_session() {
+        let labels: Vec<&str> = Tab::ALL.iter().map(|(_, l, _)| *l).collect();
+        let settings = labels.iter().position(|l| *l == "Configurações").unwrap();
+        assert_eq!(labels[settings + 1], "Sobre");
+        assert_eq!(settings + 2, labels.len(), "Sobre stays last");
+        assert_eq!(Tab::GROUP_STARTS.last(), Some(&settings), "the last group starts at Configurações");
+        assert!(!Tab::Settings.needs_session() && !Tab::About.needs_session());
+        assert!(
+            Tab::ALL.iter().filter(|(t, ..)| !matches!(t, Tab::Settings | Tab::About)).all(|(t, ..)| t.needs_session())
+        );
+    }
 }

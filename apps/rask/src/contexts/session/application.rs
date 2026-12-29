@@ -1,6 +1,6 @@
 //! Casos de uso e portas do contexto Session.
 use super::domain::{
-    DebugSession, DebugSessionState, DebuggerUrl, MetroTarget, SessionEvent, SessionTarget, version_text,
+    DebugSession, DebugSessionState, DebuggerUrl, MetroPort, MetroTarget, SessionEvent, SessionTarget, version_text,
 };
 use crate::shared_kernel::{EventBus, SessionId};
 use async_trait::async_trait;
@@ -83,8 +83,8 @@ pub trait CdpConnection: CdpChannel {
 /// Anticorruption port over Metro's inspector proxy (SPEC-0001 and SPEC-0002 section 7).
 #[async_trait]
 pub trait MetroGateway: Send + Sync {
-    /// The pages Metro lists now (`GET /json/list`); `Err` when Metro does not answer.
-    async fn targets(&self) -> Result<Vec<MetroTarget>, String>;
+    /// The pages the Metro on `port` lists now (`GET /json/list`); `Err` when it does not answer.
+    async fn targets(&self, port: MetroPort) -> Result<Vec<MetroTarget>, String>;
     /// Opens the CDP WebSocket. The caller owns the timeout and drops the future
     /// on expiry, which must close the socket.
     async fn connect(&self, url: &DebuggerUrl) -> Result<Arc<dyn CdpConnection>, CdpConnectionError>;
@@ -125,6 +125,8 @@ pub struct SessionsSnapshot {
     pub sessions: Vec<SessionView>,
     pub active_id: Option<SessionId>,
     pub metro: MetroStatus,
+    /// Where Metro's list is read (SPEC-0044).
+    pub port: MetroPort,
 }
 
 struct Entry {
@@ -140,6 +142,7 @@ struct State {
     entries: Vec<Entry>, // oldest first
     active: Option<SessionId>,
     metro: MetroStatus,
+    port: MetroPort,
     discovery: Option<AbortHandle>,
     /// Numbers the sessions: a page that comes back gets a new [`SessionId`].
     opened: u64,
@@ -180,8 +183,10 @@ impl SessionService {
         bus: EventBus,
         handshake_timeout: Duration,
         discovery_interval: Duration,
+        port: MetroPort,
     ) -> Arc<Self> {
-        Arc::new(Self { gateway, bus, handshake_timeout, discovery_interval, state: Mutex::default() })
+        let state = Mutex::new(State { port, ..State::default() });
+        Arc::new(Self { gateway, bus, handshake_timeout, discovery_interval, state })
     }
 
     /// Starts reading Metro's list, now and then every `discovery_interval`.
@@ -192,8 +197,9 @@ impl SessionService {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                let listed = this.gateway.targets().await;
-                this.on_targets(listed);
+                let port = this.lock().port;
+                let listed = this.gateway.targets(port).await;
+                this.on_targets(port, listed);
             }
         });
         self.lock().discovery = Some(task.abort_handle());
@@ -229,7 +235,31 @@ impl SessionService {
             sessions: s.entries.iter().map(|e| view(&e.session)).collect(),
             active_id: s.active.clone(),
             metro: s.metro,
+            port: s.port,
         }
+    }
+
+    /// Looks for Metro on `port` from the next read on (SPEC-0044 section 5). Every live session
+    /// ends first: two Metros may list pages with the same id, and a session of the old port must
+    /// never pass for a page of the new one. False, and nothing changes, when `port` is the current one.
+    pub fn set_port(&self, port: MetroPort) -> bool {
+        let live: Vec<SessionId> = {
+            let mut s = self.lock();
+            if s.port == port {
+                return false;
+            }
+            s.port = port;
+            s.metro = MetroStatus::Unknown;
+            s.entries
+                .iter()
+                .filter(|e| e.session.state() != DebugSessionState::Disconnected)
+                .map(|e| e.session.session_id.clone())
+                .collect()
+        };
+        for id in live {
+            self.disconnect(&id);
+        }
+        true
     }
 
     pub fn select(&self, id: &SessionId) {
@@ -252,16 +282,23 @@ impl SessionService {
         }
     }
 
-    /// Reconciles the sessions with one read of Metro's list. A failed read changes
-    /// no session: their sockets close by themselves when Metro goes away.
-    fn on_targets(self: &Arc<Self>, listed: Result<Vec<MetroTarget>, String>) {
+    /// Reconciles the sessions with one read of the list of the Metro on `port`. A failed read
+    /// changes no session: their sockets close by themselves when Metro goes away. A read of a
+    /// port that is no longer the current one is dropped whole.
+    fn on_targets(self: &Arc<Self>, port: MetroPort, listed: Result<Vec<MetroTarget>, String>) {
         let Ok(targets) = listed else {
-            self.lock().metro = MetroStatus::Unreachable;
+            let mut s = self.lock();
+            if s.port == port {
+                s.metro = MetroStatus::Unreachable;
+            }
             return;
         };
         let ids: HashSet<&str> = targets.iter().map(|t| t.id.as_str()).collect();
         let gone: Vec<SessionId> = {
             let mut s = self.lock();
+            if s.port != port {
+                return;
+            }
             s.metro = MetroStatus::Reachable;
             s.entries
                 .iter()
@@ -274,14 +311,14 @@ impl SessionService {
             self.disconnect(&id);
         }
         for t in &targets {
-            self.on_listed(t);
+            self.on_listed(port, t);
         }
     }
 
-    fn on_listed(self: &Arc<Self>, t: &MetroTarget) {
+    fn on_listed(self: &Arc<Self>, port: MetroPort, t: &MetroTarget) {
         let (id, url) = {
             let mut s = self.lock();
-            if s.live_of(&t.id).is_some() {
+            if s.port != port || s.live_of(&t.id).is_some() {
                 return;
             }
             // A page that comes back never revives its ended session: it opens a new one.

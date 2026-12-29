@@ -47,6 +47,47 @@ fn set_once(field: &mut Option<String>, value: Option<&str>) -> bool {
     true
 }
 
+/// Rask only talks to loopback: the host of Metro's list is never a setting (SPEC-0044 section 9).
+pub const METRO_HOST: &str = "localhost";
+
+/// TCP port of `localhost` where Rask looks for Metro, 1 to 65535 (glossary: Porta do Metro).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetroPort(u16);
+
+impl MetroPort {
+    /// Where Metro listens by default, for React Native CLI and Expo alike.
+    pub const DEFAULT: Self = Self(8081);
+
+    pub fn new(port: u16) -> Option<Self> {
+        (port != 0).then_some(Self(port))
+    }
+
+    /// Decimal digits, surrounding spaces ignored; anything else is no port (SPEC-0044 CA-01).
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits = text.trim();
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Self::new(digits.parse().ok()?)
+    }
+
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+
+impl Default for MetroPort {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl std::fmt::Display for MetroPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// One debuggable page Metro lists in `/json/list` (glossary: Alvo do Metro).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetroTarget {
@@ -245,6 +286,17 @@ pub fn version_text(major: i64, minor: i64, patch: i64, prerelease: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spec_0044_ca_01_reads_metro_ports() {
+        for (text, port) in [("8081", 8081), (" 19000 ", 19000), ("1", 1), ("65535", 65535)] {
+            assert_eq!(MetroPort::parse(text).map(MetroPort::get), Some(port), "{text:?}");
+        }
+        for bad in ["", "0", "65536", "-1", "80a", "8081.0", "+8081", "99999999999999999999"] {
+            assert_eq!(MetroPort::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(MetroPort::default().to_string(), "8081");
+    }
 
     fn target(id: &str) -> MetroTarget {
         MetroTarget {

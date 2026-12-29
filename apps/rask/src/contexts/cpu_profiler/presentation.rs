@@ -1,13 +1,53 @@
-//! Painel do CPU profiler (SPEC-0005 seção 8), no sistema visual do artefato de referência (ADR-0010).
+//! Painel do CPU profiler (SPEC-0005 seção 8), no sistema visual do artefato de referência (ADR-0010),
+//! e o bloco CPU da aba Configurações (SPEC-0047 seção 8).
 use super::application::{CpuProfilerService, ProfileTab, ProfileTrees};
 use super::domain::{CallTree, Library, Micros, RecordingState, SamplingPeriod};
-use crate::shared_kernel::{SessionId, theme};
+use crate::shared_kernel::{Preferences, SessionId, save_preference, theme};
 use eframe::egui;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub const IDLE: &str = "Grave um intervalo para ver onde o tempo foi gasto.";
+const PERIOD_SECTION: &str = "cpu";
+const PERIOD_KEY: &str = "sampling_period";
+pub const PERIOD_BODY: &str =
+    "Período com que cada app novo começa. Um período mais curto mostra funções rápidas e pesa mais no app.";
+
+fn period_key(period: SamplingPeriod) -> &'static str {
+    match period {
+        SamplingPeriod::Low => "low",
+        SamplingPeriod::Medium => "medium",
+        SamplingPeriod::High => "high",
+    }
+}
+
+/// The saved default period; anything missing or unknown is `Medium`, silently (SPEC-0047 section 7).
+pub fn saved_period(prefs: Option<&Preferences>) -> SamplingPeriod {
+    let saved = prefs.and_then(|p| p.get(PERIOD_SECTION, PERIOD_KEY));
+    SamplingPeriod::ALL.into_iter().find(|p| saved.as_deref() == Some(period_key(*p))).unwrap_or_default()
+}
+
+pub fn save_period(prefs: Option<&Preferences>, period: SamplingPeriod) -> Result<(), String> {
+    save_preference(prefs, PERIOD_SECTION, PERIOD_KEY, period_key(period))
+}
+
+/// The "CPU" block of Configurações: the period new sessions start with. Returns the one clicked.
+pub fn settings_block(ui: &mut egui::Ui, period: SamplingPeriod) -> Option<SamplingPeriod> {
+    theme::settings_block(ui, "CPU", |ui| {
+        theme::setting_row(
+            ui,
+            "Período de amostragem",
+            PERIOD_BODY,
+            |ui| {
+                let labels = SamplingPeriod::ALL.map(SamplingPeriod::label);
+                let selected = SamplingPeriod::ALL.iter().position(|p| *p == period).unwrap_or_default();
+                theme::segmented(ui, &labels, selected).map(|i| SamplingPeriod::ALL[i])
+            },
+            |_, _| {},
+        )
+    })
+}
 pub const NO_SAMPLES: &str = "Nenhuma amostra. O app estava ocioso?";
 pub const DEBUG_WARNING: &str = "Tempos medidos num build de desenvolvimento, com o Metro: não representam produção.";
 const ROW_HEIGHT: f32 = 26.0;
@@ -259,6 +299,29 @@ impl CpuPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spec_0047_ca_01_the_saved_default_period_and_its_fallback() {
+        assert_eq!(saved_period(None), SamplingPeriod::Medium);
+        let dir = std::env::temp_dir().join(format!("rask-cpu-period-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("preferences.json");
+        let prefs = Preferences::new(path.clone());
+        assert_eq!(saved_period(Some(&prefs)), SamplingPeriod::Medium, "no file");
+        std::fs::write(&path, r#"{"cpu": {"sampling_period": "xyz"}, "metro": {"port": "8082"}}"#).unwrap();
+        assert_eq!(saved_period(Some(&prefs)), SamplingPeriod::Medium);
+        for period in SamplingPeriod::ALL {
+            save_period(Some(&prefs), period).unwrap();
+            assert_eq!(saved_period(Some(&prefs)), period);
+        }
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            (doc["cpu"]["sampling_period"].as_str(), doc["metro"]["port"].as_str()),
+            (Some("high"), Some("8082"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn formats() {

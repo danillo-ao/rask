@@ -490,6 +490,10 @@ pub enum Icon {
     LayoutBottom,
     LayoutRight,
     Info,
+    /// Gear (Hugeicons "settings-02"): the Configurações destination (SPEC-0044).
+    Settings,
+    /// Arrow into a tray (Hugeicons "download-01"): installing a version (SPEC-0045).
+    Download,
     /// Three stacked servers (Hugeicons "server-stack-03"): a base URL group (SPEC-0038).
     ServerStack,
     /// Panel with an arrow pointing left (Hugeicons names it "open").
@@ -521,6 +525,8 @@ impl Icon {
             Self::LayoutBottom => egui::include_image!("../../assets/icons/layout-bottom.svg"),
             Self::LayoutRight => egui::include_image!("../../assets/icons/layout-right.svg"),
             Self::Info => egui::include_image!("../../assets/icons/information-circle.svg"),
+            Self::Settings => egui::include_image!("../../assets/icons/settings-02.svg"),
+            Self::Download => egui::include_image!("../../assets/icons/download-01.svg"),
             Self::ServerStack => egui::include_image!("../../assets/icons/server-stack-03.svg"),
             Self::PanelLeftOpen => egui::include_image!("../../assets/icons/panel-left-open.svg"),
             Self::PanelLeftClose => egui::include_image!("../../assets/icons/panel-left-close.svg"),
@@ -647,7 +653,16 @@ pub fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, on: bool, badge: Opt
 /// Settings row: label on the left, an on/off switch on the right. Clicking anywhere on the row toggles.
 /// Returns true when clicked; a disabled `ui` draws it dimmed and ignores clicks.
 pub fn switch(ui: &mut egui::Ui, on: bool, label: &str) -> bool {
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
+    switch_in(ui, ui.available_width(), on, label, true)
+}
+
+/// The switch alone, for a [`setting_row`] whose label sits beside it; `name` is spoken.
+pub fn bare_switch(ui: &mut egui::Ui, on: bool, name: &str) -> bool {
+    switch_in(ui, 30.0, on, name, false)
+}
+
+fn switch_in(ui: &mut egui::Ui, width: f32, on: bool, label: &str, show_label: bool) -> bool {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::click());
     let enabled = ui.is_enabled();
     // State indication: short, eased and interruptible.
     let t = ui.ctx().animate_bool_with_time_and_easing(r.id, on, DUR_SHORT, EASE_OUT);
@@ -669,15 +684,234 @@ pub fn switch(ui: &mut egui::Ui, on: bool, label: &str) -> bool {
             egui::StrokeKind::Outside,
         );
     }
-    ui.painter().text(
-        egui::pos2(rect.left(), rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(13.0),
-        TEXT.gamma_multiply(dim),
-    );
+    if show_label {
+        ui.painter().text(
+            egui::pos2(rect.left(), rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(13.0),
+            TEXT.gamma_multiply(dim),
+        );
+    }
     r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, on, label));
     r.clicked()
+}
+
+/// Widest a page of reading and choosing gets (Sobre, Configurações): a reading measure.
+pub const READING_COLUMN: f32 = 680.0;
+
+/// A scrolling page whose content stands in one column of [`READING_COLUMN`], centred in the
+/// workspace however wide the window is.
+pub fn reading_column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            Frame::new()
+                .inner_margin(Margin { left: 24, right: 24, top: 32, bottom: 24 })
+                .show(ui, |ui| {
+                    let width = ui.available_width().min(READING_COLUMN);
+                    let gap = ui.spacing().item_spacing.x;
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space((ui.available_width() - width) / 2.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.set_width(width);
+                            add(ui)
+                        })
+                        .inner
+                    })
+                    .inner
+                })
+                .inner
+        })
+        .inner
+}
+
+/// A line of state under a control, its glyph before it: an error in red, a warning in amber.
+/// The glyph carries the meaning with the colour, never the colour alone.
+pub fn notice(ui: &mut egui::Ui, text: &str, color: Color32) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (slot, _) = ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::hover());
+        Icon::Alert
+            .image(12.0, color)
+            .paint_at(ui, egui::Rect::from_center_size(slot.center(), egui::vec2(12.0, 12.0)));
+        ui.add(egui::Label::new(RichText::new(text).size(12.0).line_height(Some(16.0)).color(color)).wrap());
+    });
+}
+
+/// Hairline across the panel at the cursor: the seam between two cells of one panel.
+pub fn seam(ui: &mut egui::Ui) {
+    let y = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, BORDER));
+}
+
+/// One block of Configurações (SPEC-0044 section 8): its title, then one panel whose rows
+/// [`add`] lays out, cut by [`seam`]s.
+pub fn settings_block<R>(ui: &mut egui::Ui, heading: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.label(title(heading));
+    ui.add_space(2.0);
+    panel()
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// A row of a settings block: the label and its one-sentence explanation on the left, the control
+/// at the right edge, and under the explanation whatever `extra` adds (a state line, an error),
+/// given what the control returned this frame.
+pub fn setting_row<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    body: &str,
+    control: impl FnOnce(&mut egui::Ui) -> R,
+    extra: impl FnOnce(&mut egui::Ui, &R),
+) -> R {
+    Frame::new()
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // The control is laid out left to right in a slot as wide as it measured last pass, so
+            // its parts keep their order; a new width discards the pass before it is painted.
+            let id = ui.id().with(("setting_row", label));
+            let known = ui.data(|d| d.get_temp::<f32>(id));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                let slot = egui::vec2(known.unwrap_or(ui.available_width()), CONTROL_HEIGHT);
+                let placed =
+                    ui.allocate_ui_with_layout(slot, egui::Layout::left_to_right(egui::Align::Center), control);
+                let width = placed.response.rect.width();
+                if known != Some(width) {
+                    ui.data_mut(|d| d.insert_temp(id, width));
+                    ui.ctx().request_discard("setting row control width");
+                }
+                let inner = placed.inner;
+                ui.add_space(24.0);
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.add_space(5.0); // the label's line centres on the 28 pt control beside it
+                    ui.label(RichText::new(label).size(13.0).color(TEXT));
+                    ui.add(
+                        egui::Label::new(RichText::new(body).size(12.0).line_height(Some(18.0)).color(MUTED)).wrap(),
+                    );
+                    extra(ui, &inner);
+                });
+                inner
+            })
+            .inner
+        })
+        .inner
+}
+
+/// A few options side by side in one sunk track, the chosen one lifted with the selection tint.
+/// Returns the option clicked when it is not the chosen one.
+pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize> {
+    let mut clicked = None;
+    Frame::new()
+        .fill(WELL)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                for (i, label) in labels.iter().enumerate() {
+                    let on = i == selected;
+                    let text = RichText::new(*label).size(12.0).color(if on { HEADING } else { TEXT_SOFT });
+                    // Only the fill is fixed: hover and keyboard focus keep their own edges.
+                    let button = egui::Button::new(text).corner_radius(CornerRadius::same(RADIUS_CHIP));
+                    let button = if on { button.fill(SELECTED) } else { button.frame_when_inactive(false) };
+                    let r = ui.add(button.min_size(egui::vec2(0.0, CONTROL_HEIGHT - 6.0)));
+                    r.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), on, *label)
+                    });
+                    if r.clicked() && !on {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        });
+    clicked
+}
+
+/// One of a set of exclusive options, as a full-width row: the radio mark, the label and its
+/// explanation. The chosen mark is amber, the person's choice. Returns true when clicked.
+pub fn choice(ui: &mut egui::Ui, on: bool, label: &str, body: &str) -> bool {
+    let id = ui.next_auto_id();
+    let inner = Frame::new().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let (mark, _) = ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::hover());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(label).size(13.0).color(if on { HEADING } else { TEXT }));
+                ui.add(egui::Label::new(RichText::new(body).size(12.0).line_height(Some(18.0)).color(MUTED)).wrap());
+            });
+            mark
+        })
+        .inner
+    });
+    let (rect, mark) = (inner.response.rect, inner.inner);
+    let r = ui.interact(rect, id, egui::Sense::click());
+    let t = ui.ctx().animate_bool_with_time_and_easing(r.id, r.hovered() && !on, DUR_MICRO, EASE_OUT);
+    if t > 0.0 {
+        // Under the text: painted on the layer below this frame's shapes would hide nothing.
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, RAISED.gamma_multiply(t * 0.6));
+    }
+    let centre = egui::pos2(mark.center().x, mark.center().y);
+    let shown = ui.ctx().animate_bool_with_time_and_easing(r.id.with("on"), on, DUR_SHORT, EASE_OUT);
+    ui.painter().circle_stroke(centre, 7.0, Stroke::new(1.5_f32, BORDER_STRONG.lerp_to_gamma(ACCENT, shown)));
+    if shown > 0.0 {
+        ui.painter().circle_filled(centre, 3.5 * shown, ACCENT);
+    }
+    if r.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(RADIUS_CONTROL),
+            Stroke::new(1.5_f32, FOCUS),
+            egui::StrokeKind::Inside,
+        );
+    }
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), on, label));
+    r.clicked()
+}
+
+/// Single-line field sunk into the well, with a fixed `prefix` in muted mono before the text the
+/// person types; `width` is the editable part's. The edge turns amber while typing and red while `invalid`.
+pub fn prefixed_field(
+    ui: &mut egui::Ui,
+    prefix: &str,
+    text: &mut String,
+    width: f32,
+    invalid: bool,
+    name: &str,
+) -> egui::Response {
+    let inner = Frame::new()
+        .fill(WELL)
+        .stroke(Stroke::new(1.0_f32, if invalid { RED } else { CONTROL_STROKE }))
+        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(mono(prefix).color(MUTED));
+            let edit =
+                egui::TextEdit::singleline(text).font(egui::TextStyle::Monospace).frame(false).desired_width(width);
+            let r = ui.add(edit);
+            r.widget_info(|| egui::WidgetInfo::text_edit(ui.is_enabled(), "", text.as_str(), name));
+            r
+        });
+    if inner.inner.has_focus() {
+        let r = CornerRadius::same(RADIUS_CONTROL);
+        let edge = if invalid { RED } else { FOCUS };
+        ui.painter().rect_stroke(inner.response.rect, r, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+    }
+    inner.inner
 }
 
 /// Gradient from the panel colour at the plot border to transparent inwards.

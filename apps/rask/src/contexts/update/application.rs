@@ -1,5 +1,6 @@
-//! Casos de uso da atualização (SPEC-0035 seção 6): localizar o bundle, buscar, instalar, reiniciar.
-use super::domain::{AppVersion, PublishedRelease, Update, UpdateState, bundle_of, no_write_access};
+//! Casos de uso da atualização (SPEC-0035 e SPEC-0045 seção 6): localizar o bundle, buscar,
+//! instalar, reiniciar, escolher o modo.
+use super::domain::{AppVersion, PublishedRelease, Update, UpdateMode, UpdateState, bundle_of, no_write_access};
 use crate::shared_kernel::Clock;
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ pub trait Installer: Send + Sync {
 pub struct UpdateView {
     pub running: AppVersion,
     pub state: UpdateState,
+    pub mode: UpdateMode,
 }
 
 pub struct UpdateService {
@@ -44,12 +46,13 @@ impl UpdateService {
         clock: Arc<dyn Clock>,
         running: AppVersion,
         exe: &Path,
+        mode: UpdateMode,
     ) -> Arc<Self> {
         let located = bundle_of(exe).map_err(str::to_string).and_then(|bundle| {
             let dir = bundle.parent().unwrap_or(Path::new("/"));
             if installer.can_write(dir) { Ok(bundle) } else { Err(no_write_access(dir)) }
         });
-        let update = Update::new(running, located.as_ref().err().cloned());
+        let update = Update::new(running, located.as_ref().err().cloned(), mode);
         Arc::new(Self { feed, installer, clock, bundle: located.ok(), update: Mutex::new(update) })
     }
 
@@ -59,15 +62,22 @@ impl UpdateService {
 
     pub fn view(&self) -> UpdateView {
         let u = self.lock();
-        UpdateView { running: u.running(), state: u.state().clone() }
+        UpdateView { running: u.running(), state: u.state().clone(), mode: u.mode() }
     }
 
-    /// The check on open (CA-05): the same as the button, without the user.
+    /// The check on open (SPEC-0035 CA-05): the same as the button, without the user; none in `Manual`.
     pub fn start(self: &Arc<Self>) {
-        self.check();
+        if self.lock().mode().checks_on_open() {
+            self.check();
+        }
     }
 
-    /// "Buscar atualizações": checks and, when a newer version is out, installs it in the background.
+    pub fn set_mode(&self, mode: UpdateMode) {
+        self.lock().set_mode(mode);
+    }
+
+    /// "Buscar atualizações": checks and, when a newer version is out, installs it in the background
+    /// or, outside `Automatic`, leaves it `Available` (SPEC-0045).
     pub fn check(self: &Arc<Self>) {
         if !self.lock().begin_check() {
             return; // CA-08
@@ -82,10 +92,24 @@ impl UpdateService {
             Ok(r) => r,
             Err(reason) => return self.fail(reason),
         };
-        if !self.lock().release_found(release.version, self.clock.now_ms()) {
-            return;
-        }
-        match self.installer.install(bundle, &release).await {
+        let now = self.clock.now_ms();
+        let Some(release) = self.lock().release_found(release, now) else { return };
+        self.install_release(bundle, &release).await;
+    }
+
+    /// "Instalar X.Y.Z": installs the release waiting in `Available`; nothing in any other state.
+    pub fn install(self: &Arc<Self>) {
+        let Some(release) = self.lock().begin_install() else { return };
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Some(bundle) = this.bundle.as_deref() {
+                this.install_release(bundle, &release).await;
+            }
+        });
+    }
+
+    async fn install_release(&self, bundle: &Path, release: &PublishedRelease) {
+        match self.installer.install(bundle, release).await {
             Ok(()) => self.lock().installed(),
             Err(reason) => self.fail(reason),
         }

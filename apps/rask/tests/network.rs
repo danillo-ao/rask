@@ -47,6 +47,7 @@ async fn rig_on(
         bus.clone(),
         Duration::from_secs(5),
         Duration::from_millis(20),
+        metro.metro_port(),
     );
     let channels: Arc<dyn CdpChannels> = sessions.clone();
     let timing = HookTiming { renew_every: RENEW_EVERY, ..HookTiming::default() };

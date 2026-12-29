@@ -1,4 +1,5 @@
-//! Modelo do contexto Update (SPEC-0035): versão do Rask, release publicada e o agregado `Update`.
+//! Modelo do contexto Update (SPEC-0035 e SPEC-0045): versão do Rask, release publicada, modo de
+//! atualização e o agregado `Update`.
 use std::path::{Path, PathBuf};
 
 /// `MAJOR.MINOR.PATCH`; the derived order is numeric, field by field.
@@ -34,6 +35,26 @@ pub struct PublishedRelease {
     pub sha256: String,
 }
 
+/// When Rask looks for and installs a new version (glossary: Modo de atualização, SPEC-0045).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateMode {
+    /// Checks on open and installs what it finds.
+    #[default]
+    Automatic,
+    /// Checks on open and waits for the user to ask for the install.
+    AskFirst,
+    /// Checks only when the user asks, and waits for the user to ask for the install.
+    Manual,
+}
+
+impl UpdateMode {
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::AskFirst, Self::Manual];
+
+    pub fn checks_on_open(self) -> bool {
+        self != Self::Manual
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateState {
     /// Rask cannot replace itself where it runs. Terminal.
@@ -42,6 +63,10 @@ pub enum UpdateState {
     Checking,
     UpToDate {
         checked_at: i64,
+    },
+    /// A newer release was found and nothing was downloaded: the user asks for the install (SPEC-0045).
+    Available {
+        release: PublishedRelease,
     },
     Installing {
         version: AppVersion,
@@ -56,16 +81,26 @@ pub enum UpdateState {
     },
 }
 
-/// One per execution of Rask (SPEC-0035 section 5).
+/// One per execution of Rask (SPEC-0035 section 5, SPEC-0045 section 5).
 #[derive(Clone, Debug)]
 pub struct Update {
     running: AppVersion,
     state: UpdateState,
+    mode: UpdateMode,
 }
 
 impl Update {
-    pub fn new(running: AppVersion, unavailable: Option<String>) -> Self {
-        Self { running, state: unavailable.map_or(UpdateState::Idle, UpdateState::Unavailable) }
+    pub fn new(running: AppVersion, unavailable: Option<String>, mode: UpdateMode) -> Self {
+        Self { running, state: unavailable.map_or(UpdateState::Idle, UpdateState::Unavailable), mode }
+    }
+
+    pub fn mode(&self) -> UpdateMode {
+        self.mode
+    }
+
+    /// Starts, cancels and changes nothing: the mode in force counts when a check ends.
+    pub fn set_mode(&mut self, mode: UpdateMode) {
+        self.mode = mode;
     }
 
     pub fn running(&self) -> AppVersion {
@@ -81,22 +116,34 @@ impl Update {
         use UpdateState::*;
         match self.state {
             Unavailable(_) | Checking | Installing { .. } | ReadyToRestart { .. } => false,
-            Idle | UpToDate { .. } | Failed { .. } => {
+            Idle | UpToDate { .. } | Failed { .. } | Available { .. } => {
                 self.state = Checking;
                 true
             }
         }
     }
 
-    /// The published version arrived; true when it must be installed (strictly newer only).
-    pub fn release_found(&mut self, published: AppVersion, now_ms: i64) -> bool {
-        let newer = published > self.running;
-        self.state = if newer {
-            UpdateState::Installing { version: published }
-        } else {
-            UpdateState::UpToDate { checked_at: now_ms }
-        };
-        newer
+    /// The published release arrived; returns it when it must be installed now. Only a strictly
+    /// newer one counts, and only `Automatic` installs it at once: the others wait in `Available`.
+    pub fn release_found(&mut self, published: PublishedRelease, now_ms: i64) -> Option<PublishedRelease> {
+        if published.version <= self.running {
+            self.state = UpdateState::UpToDate { checked_at: now_ms };
+            return None;
+        }
+        if self.mode != UpdateMode::Automatic {
+            self.state = UpdateState::Available { release: published };
+            return None;
+        }
+        self.state = UpdateState::Installing { version: published.version };
+        Some(published)
+    }
+
+    /// "Instalar X.Y.Z": the release waiting in `Available`, now `Installing`; `None` in any other state.
+    pub fn begin_install(&mut self) -> Option<PublishedRelease> {
+        let UpdateState::Available { release } = &self.state else { return None };
+        let release = release.clone();
+        self.state = UpdateState::Installing { version: release.version };
+        Some(release)
     }
 
     pub fn installed(&mut self) {
@@ -149,6 +196,14 @@ mod tests {
         AppVersion { major, minor, patch }
     }
 
+    fn rel(major: u32, minor: u32, patch: u32) -> PublishedRelease {
+        PublishedRelease {
+            version: v(major, minor, patch),
+            dmg_url: "https://example.test/x.dmg".into(),
+            sha256: "ab".into(),
+        }
+    }
+
     #[test]
     fn spec_0035_ca_01_reads_versions_and_orders_them_numerically() {
         assert_eq!(AppVersion::parse("v0.2.0"), Some(v(0, 2, 0)));
@@ -183,26 +238,56 @@ mod tests {
 
     #[test]
     fn spec_0035_ca_08_no_second_check_while_busy_or_terminal() {
-        let mut u = Update::new(v(0, 1, 0), None);
+        let mut u = Update::new(v(0, 1, 0), None, UpdateMode::Automatic);
         assert!(u.begin_check());
         assert!(!u.begin_check()); // Checking
-        assert!(u.release_found(v(0, 2, 0), 1));
+        assert!(u.release_found(rel(0, 2, 0), 1).is_some());
         assert!(!u.begin_check()); // Installing
         u.installed();
         assert_eq!(u.state(), &UpdateState::ReadyToRestart { version: v(0, 2, 0) });
         assert!(!u.begin_check());
-        assert!(!Update::new(v(0, 1, 0), Some(NOT_IN_APP.into())).begin_check());
+        assert!(!Update::new(v(0, 1, 0), Some(NOT_IN_APP.into()), UpdateMode::Automatic).begin_check());
     }
 
     #[test]
     fn spec_0035_ca_06_only_a_strictly_newer_release_is_installed() {
-        let mut u = Update::new(v(0, 1, 0), None);
-        for published in [v(0, 1, 0), v(0, 0, 9)] {
+        let mut u = Update::new(v(0, 1, 0), None, UpdateMode::Automatic);
+        for published in [rel(0, 1, 0), rel(0, 0, 9)] {
             assert!(u.begin_check());
-            assert!(!u.release_found(published, 7));
+            assert!(u.release_found(published, 7).is_none());
             assert_eq!(u.state(), &UpdateState::UpToDate { checked_at: 7 });
         }
         u.failed("x".into(), 8);
         assert!(u.begin_check()); // a failed check can be retried
+    }
+
+    #[test]
+    fn spec_0045_ca_07_the_mode_counts_when_a_check_ends_and_never_installs_by_itself() {
+        let mut u = Update::new(v(0, 1, 0), None, UpdateMode::AskFirst);
+        assert!(u.begin_check());
+        u.set_mode(UpdateMode::Automatic); // changed while checking
+        assert_eq!(u.release_found(rel(0, 2, 0), 1), Some(rel(0, 2, 0)));
+        assert_eq!(u.state(), &UpdateState::Installing { version: v(0, 2, 0) });
+
+        let mut u = Update::new(v(0, 1, 0), None, UpdateMode::AskFirst);
+        assert!(u.begin_check());
+        assert_eq!(u.release_found(rel(0, 2, 0), 1), None);
+        u.set_mode(UpdateMode::Automatic);
+        assert_eq!(u.state(), &UpdateState::Available { release: rel(0, 2, 0) });
+        assert_eq!(u.begin_install(), Some(rel(0, 2, 0)));
+        assert_eq!(u.state(), &UpdateState::Installing { version: v(0, 2, 0) });
+        assert_eq!(u.begin_install(), None, "only from Available");
+    }
+
+    #[test]
+    fn spec_0045_ca_02_and_ca_04_manual_waits_for_the_user_twice() {
+        assert!(!UpdateMode::Manual.checks_on_open());
+        assert!(UpdateMode::Automatic.checks_on_open() && UpdateMode::AskFirst.checks_on_open());
+        let mut u = Update::new(v(0, 1, 0), None, UpdateMode::Manual);
+        assert_eq!(u.state(), &UpdateState::Idle);
+        assert!(u.begin_check());
+        assert_eq!(u.release_found(rel(0, 2, 0), 1), None);
+        assert_eq!(u.state(), &UpdateState::Available { release: rel(0, 2, 0) });
+        assert!(u.begin_check(), "a waiting release does not block a new check");
     }
 }

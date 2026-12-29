@@ -1,10 +1,11 @@
-//! Painel do inspetor de network (SPEC-0004 seção 8).
+//! Painel do inspetor de network (SPEC-0004 seção 8) e o bloco Requisições da aba Configurações
+//! (SPEC-0046 seção 8).
 use super::application::{HarExport, NetworkAvailability, NetworkFilter, NetworkService, NetworkView, StatusClass};
 use super::domain::{
     CaptureSource, CaptureSummary, Headers, HttpBody, HttpTransaction, Micros, TransactionStatus, classify_body,
     group_by_base_url, is_sensitive_header, mask_header, render_body, to_curl,
 };
-use crate::shared_kernel::{Preferences, SessionId, theme};
+use crate::shared_kernel::{Preferences, SessionId, save_preference, theme};
 use chrono::TimeZone;
 use eframe::egui;
 use std::collections::HashSet;
@@ -48,6 +49,8 @@ pub enum DetailPlacement {
 impl DetailPlacement {
     const SECTION: &str = "network";
     const KEY: &str = "detail_placement";
+    /// "Agrupar por base URL", kept in the same section (SPEC-0046 section 7).
+    const GROUP_KEY: &str = "group_by_base_url";
 
     fn as_str(self) -> &'static str {
         match self {
@@ -226,23 +229,59 @@ pub struct NetworkPanel {
     grouped: bool,
     collapsed: HashSet<Option<String>>,
     placement: DetailPlacement,
-    /// Where the placement is kept between launches; `None` keeps it for this run only.
+    /// Where the placement and the grouping are kept between launches; `None` keeps them for this run only.
     prefs: Option<Preferences>,
 }
 
+const PLACEMENT_CHOICES: [&str; 2] = ["Embaixo", "À direita"];
+
 impl NetworkPanel {
     pub fn new(prefs: Option<Preferences>) -> Self {
-        let saved = prefs.as_ref().and_then(|p| p.get(DetailPlacement::SECTION, DetailPlacement::KEY));
-        Self { placement: DetailPlacement::parse(saved.as_deref()), prefs, ..Self::default() }
+        let saved = |key| prefs.as_ref().and_then(|p| p.get(DetailPlacement::SECTION, key));
+        let placement = DetailPlacement::parse(saved(DetailPlacement::KEY).as_deref());
+        let grouped = saved(DetailPlacement::GROUP_KEY).as_deref() == Some("on");
+        Self { placement, grouped, prefs, ..Self::default() }
     }
 
     /// Moves the details at once; the selection, the open tab and revealed headers stay as they are.
     /// A failed write only means the choice is not kept for the next launch (SPEC-0034 CA-07).
-    fn set_placement(&mut self, placement: DetailPlacement) {
+    fn set_placement(&mut self, placement: DetailPlacement) -> Result<(), String> {
         self.placement = placement;
-        if let Some(prefs) = &self.prefs {
-            let _ = prefs.set(DetailPlacement::SECTION, DetailPlacement::KEY, placement.as_str());
-        }
+        save_preference(self.prefs.as_ref(), DetailPlacement::SECTION, DetailPlacement::KEY, placement.as_str())
+    }
+
+    /// Groups the table by base URL, or not, and keeps the choice (SPEC-0046 CA-02).
+    fn set_grouped(&mut self, on: bool) -> Result<(), String> {
+        self.grouped = on;
+        let value = if on { "on" } else { "off" };
+        save_preference(self.prefs.as_ref(), DetailPlacement::SECTION, DetailPlacement::GROUP_KEY, value)
+    }
+
+    /// The "Requisições" block of Configurações: the same two choices this screen offers, in one state.
+    /// Returns the outcome of keeping a choice made here.
+    pub fn settings(&mut self, ui: &mut egui::Ui) -> Option<Result<(), String>> {
+        theme::settings_block(ui, "Requisições", |ui| {
+            let selected = usize::from(self.placement == DetailPlacement::Right);
+            let placement = theme::setting_row(
+                ui,
+                "Detalhes da requisição",
+                "Onde o painel de detalhes aparece na tela de Requisições.",
+                |ui| theme::segmented(ui, &PLACEMENT_CHOICES, selected),
+                |_, _| {},
+            );
+            theme::seam(ui);
+            let grouped = theme::setting_row(
+                ui,
+                "Agrupar por base URL",
+                "Mostra a tabela em grupos por esquema, host e porta.",
+                |ui| theme::bare_switch(ui, self.grouped, "Agrupar por base URL"),
+                |_, _| {},
+            );
+            let placement = placement
+                .map(|i| self.set_placement(if i == 0 { DetailPlacement::Bottom } else { DetailPlacement::Right }));
+            let grouped = grouped.then(|| self.set_grouped(!self.grouped));
+            placement.or(grouped)
+        })
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, svc: &Arc<NetworkService>, id: Option<&SessionId>) {
@@ -268,7 +307,7 @@ impl NetworkPanel {
                     ui.add_space(4.0);
                     ui.allocate_ui(egui::vec2(186.0, theme::ROW_HEIGHT), |ui| {
                         if theme::switch(ui, self.grouped, "Agrupar por base URL") {
-                            self.grouped = !self.grouped;
+                            let _ = self.set_grouped(!self.grouped); // kept or not, it groups now
                         }
                     });
                 });
@@ -515,7 +554,7 @@ impl NetworkPanel {
             ] {
                 let on = self.placement == placement;
                 if theme::icon_toggle(ui, icon, hint, on).clicked() && !on {
-                    self.set_placement(placement);
+                    let _ = self.set_placement(placement); // SPEC-0034 CA-07: it moves even when not kept
                 }
             }
         });
@@ -779,7 +818,7 @@ mod tests {
     fn spec_0034_ca_04_choosing_right_is_saved_and_other_fields_stay() {
         let (prefs, path) = prefs_with("ca04", Some(r#"{"console": {"x": "1"}, "network": {"other": "y"}}"#));
         let mut panel = NetworkPanel::new(Some(prefs));
-        panel.set_placement(DetailPlacement::Right);
+        panel.set_placement(DetailPlacement::Right).unwrap();
         let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["network"]["detail_placement"], "right");
         assert_eq!(saved["network"]["other"], "y");
@@ -791,9 +830,60 @@ mod tests {
     fn spec_0034_ca_05_moving_the_details_keeps_the_open_tab_and_revealed_headers() {
         let mut panel = NetworkPanel { tab: 4, ..NetworkPanel::default() };
         panel.revealed.toggle("0/1", "resp:set-cookie");
-        panel.set_placement(DetailPlacement::Right);
+        let _ = panel.set_placement(DetailPlacement::Right); // not kept: it still moves
         assert_eq!((panel.placement, panel.tab), (DetailPlacement::Right, 4));
         assert!(panel.revealed.is_shown("0/1", "resp:set-cookie"));
+    }
+
+    #[test]
+    fn spec_0046_ca_01_the_settings_and_the_screen_move_the_same_details() {
+        let (prefs, path) = prefs_with("0046-ca01", None);
+        let mut panel = NetworkPanel::new(Some(prefs));
+        panel.set_placement(DetailPlacement::Right).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["network"]["detail_placement"], "right");
+        assert_eq!(PLACEMENT_CHOICES[usize::from(panel.placement == DetailPlacement::Right)], "À direita");
+        panel.set_placement(DetailPlacement::Bottom).unwrap();
+        assert_eq!(PLACEMENT_CHOICES[usize::from(panel.placement == DetailPlacement::Right)], "Embaixo");
+    }
+
+    #[test]
+    fn spec_0046_ca_02_grouping_opens_as_it_was_left() {
+        let (prefs, path) = prefs_with("0046-ca02", None);
+        let mut panel = NetworkPanel::new(Some(prefs));
+        panel.set_grouped(true).unwrap();
+        assert!(NetworkPanel::new(Some(Preferences::new(path.clone()))).grouped);
+        panel.set_grouped(false).unwrap();
+        assert!(!NetworkPanel::new(Some(Preferences::new(path))).grouped);
+    }
+
+    #[test]
+    fn spec_0046_ca_03_grouping_starts_off_unless_saved_on() {
+        assert!(!NetworkPanel::new(None).grouped);
+        for (name, content, want) in [
+            ("0046-none", None, false),
+            ("0046-abc", Some(r#"{"network": {"group_by_base_url": "abc"}}"#), false),
+            ("0046-json", Some("{not json"), false),
+            ("0046-on", Some(r#"{"network": {"group_by_base_url": "on"}}"#), true),
+        ] {
+            let (prefs, _) = prefs_with(name, content);
+            assert_eq!(NetworkPanel::new(Some(prefs)).grouped, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn spec_0046_ca_04_grouping_is_saved_beside_the_placement() {
+        let (prefs, path) = prefs_with(
+            "0046-ca04",
+            Some(r#"{"network": {"detail_placement": "right"}, "cpu": {"sampling_period": "high"}}"#),
+        );
+        let mut panel = NetworkPanel::new(Some(prefs));
+        panel.set_grouped(true).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["network"]["group_by_base_url"], "on");
+        assert_eq!(saved["network"]["detail_placement"], "right");
+        assert_eq!(saved["cpu"]["sampling_period"], "high");
+        assert_eq!(panel.placement, DetailPlacement::Right);
     }
 
     #[test]
@@ -808,7 +898,7 @@ mod tests {
     fn spec_0034_ca_07_a_failed_write_still_moves_the_details() {
         let prefs = Preferences::new("/dev/null/rask/preferences.json".into());
         let mut panel = NetworkPanel::new(Some(prefs));
-        panel.set_placement(DetailPlacement::Right);
+        let _ = panel.set_placement(DetailPlacement::Right); // not kept: it still moves
         assert_eq!(panel.placement, DetailPlacement::Right);
     }
 

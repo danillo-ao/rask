@@ -1,4 +1,5 @@
-//! SPEC-0001, SPEC-0002, SPEC-0026, SPEC-0041 e SPEC-0043: descoberta pelo Metro e anexação por CDP, contra um Metro falso.
+//! SPEC-0001, SPEC-0002, SPEC-0026, SPEC-0041, SPEC-0043 e SPEC-0044: descoberta pelo Metro, porta do Metro e
+//! anexação por CDP, contra um Metro falso.
 mod support;
 
 use rask::contexts::session::application::{MetroStatus, SessionService, SessionStatus, SessionView};
@@ -14,8 +15,13 @@ struct Rig {
 }
 
 fn rig(metro: &FakeMetro, timeout: Duration, observer: Option<MethodObserver>) -> Rig {
-    let svc =
-        SessionService::new(Arc::new(metro.client(observer)), EventBus::default(), timeout, Duration::from_millis(20));
+    let svc = SessionService::new(
+        Arc::new(metro.client(observer)),
+        EventBus::default(),
+        timeout,
+        Duration::from_millis(20),
+        metro.metro_port(),
+    );
     svc.start();
     Rig { svc }
 }
@@ -334,4 +340,63 @@ async fn spec_0026_ca_05_without_metadata_the_versions_stay_absent_silently() {
         (s.target.react_native_version.as_ref(), s.failure_reason.as_ref(), s.status),
         (None, None, SessionStatus::Connected)
     );
+}
+
+#[tokio::test]
+async fn spec_0044_ca_02_the_list_is_read_on_the_port_given_at_opening() {
+    let metro = FakeMetro::start().await;
+    metro.set_pages(vec![metro.page("p1", "App")]);
+    let r = rig(&metro, Duration::from_secs(5), None);
+    assert_eq!(r.svc.current().port, metro.metro_port());
+    r.wait_status("p1", SessionStatus::Connected).await;
+}
+
+#[tokio::test]
+async fn spec_0044_ca_03_a_new_port_resets_the_status_and_is_read_next() {
+    let (old, new) = (FakeMetro::start().await, FakeMetro::start().await);
+    new.set_pages(vec![new.page("n1", "Nova")]);
+    let r = rig(&old, Duration::from_secs(5), None);
+    wait_until("old metro answers", || async { r.svc.current().metro == MetroStatus::Reachable }).await;
+    assert!(r.svc.set_port(new.metro_port()));
+    let snap = r.svc.current();
+    assert_eq!((snap.metro, snap.port), (MetroStatus::Unknown, new.metro_port()));
+    r.wait_status("n1", SessionStatus::Connected).await;
+    assert_eq!(r.svc.current().metro, MetroStatus::Reachable);
+}
+
+#[tokio::test]
+async fn spec_0044_ca_04_a_new_port_ends_the_live_sessions_and_the_same_port_changes_nothing() {
+    let metro = FakeMetro::start().await;
+    metro.set_pages(vec![metro.page("p1", "App"), single(&metro, "p2")]);
+    let r = rig(&metro, Duration::from_secs(5), None);
+    r.wait_status("p1", SessionStatus::Connected).await;
+    r.wait_status("p2", SessionStatus::AwaitingConsent).await;
+    assert!(!r.svc.set_port(metro.metro_port()), "the port in force is no change");
+    assert_eq!(r.of("p1").unwrap().status, SessionStatus::Connected);
+    assert_eq!(r.of("p2").unwrap().status, SessionStatus::AwaitingConsent);
+    let nobody = FakeMetro::start().await;
+    nobody.state.lock().unwrap().listing = false;
+    assert!(r.svc.set_port(nobody.metro_port()));
+    assert_eq!(r.of("p1").unwrap().status, SessionStatus::Disconnected);
+    assert_eq!(r.of("p2").unwrap().status, SessionStatus::Disconnected);
+}
+
+#[tokio::test]
+async fn spec_0044_ca_05_a_page_id_of_the_old_port_never_passes_for_the_new_one() {
+    let (old, new) = (FakeMetro::start().await, FakeMetro::start().await);
+    old.set_pages(vec![old.page("1", "Antigo")]);
+    new.set_pages(vec![new.page("1", "Novo")]);
+    let r = rig(&old, Duration::from_secs(5), None);
+    r.wait_status("1", SessionStatus::Connected).await;
+    let first = r.of("1").unwrap().id;
+    assert!(r.svc.set_port(new.metro_port()));
+    wait_until("a new session for the new page", || async {
+        r.of("1").is_some_and(|s| s.id != first && s.status == SessionStatus::Connected)
+    })
+    .await;
+    let sessions = r.svc.current().sessions;
+    let old_session = sessions.iter().find(|s| s.id == first).unwrap();
+    assert_eq!(old_session.status, SessionStatus::Disconnected);
+    assert_eq!(r.of("1").unwrap().name, "Novo");
+    assert_eq!(sockets(&new), 1, "the new session talks to the Metro on the new port");
 }

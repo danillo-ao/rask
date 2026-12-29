@@ -65,6 +65,7 @@ pub fn data_dir() -> Option<PathBuf> {
 
 /// `preferences.json`: interface choices the user made (SPEC-0034), never data from the inspected app.
 /// A JSON object of sections, each an object of string values.
+#[derive(Clone, Debug)]
 pub struct Preferences {
     path: PathBuf,
 }
@@ -98,6 +99,11 @@ impl Preferences {
         let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
         write_atomically(&self.path, |f| f.write_all(&bytes)).map_err(|e| e.to_string())
     }
+}
+
+/// Writes one choice where Rask keeps them; the error is the reason Configurações shows (SPEC-0044).
+pub fn save_preference(prefs: Option<&Preferences>, section: &str, key: &str, value: &str) -> Result<(), String> {
+    prefs.ok_or_else(|| "sem pasta pessoal".to_string())?.set(section, key, value)
 }
 
 #[cfg(test)]

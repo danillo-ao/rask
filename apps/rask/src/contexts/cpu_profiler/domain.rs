@@ -112,15 +112,9 @@ pub struct CpuRecording {
 }
 
 impl CpuRecording {
-    pub fn new(session_id: SessionId) -> Self {
-        Self {
-            session_id,
-            state: RecordingState::Idle,
-            period: SamplingPeriod::default(),
-            started_at: None,
-            stopped_at: None,
-            failure: None,
-        }
+    /// Starts idle at `period`, the default chosen in Configurações (SPEC-0047).
+    pub fn new(session_id: SessionId, period: SamplingPeriod) -> Self {
+        Self { session_id, state: RecordingState::Idle, period, started_at: None, stopped_at: None, failure: None }
     }
 
     pub fn state(&self) -> RecordingState {
@@ -379,7 +373,7 @@ mod tests {
 
     #[test]
     fn spec_0005_ca_07_period_is_locked_while_recording() {
-        let mut r = CpuRecording::new(SessionId("s".into()));
+        let mut r = CpuRecording::new(SessionId("s".into()), SamplingPeriod::default());
         r.set_period(SamplingPeriod::High).unwrap();
         r.begin().unwrap();
         assert!(r.set_period(SamplingPeriod::Low).is_err());
@@ -389,7 +383,7 @@ mod tests {
 
     #[test]
     fn recording_lifecycle_and_invariants() {
-        let mut r = CpuRecording::new(SessionId("s".into()));
+        let mut r = CpuRecording::new(SessionId("s".into()), SamplingPeriod::default());
         r.begin().unwrap();
         assert!(r.stop(10).is_err()); // not marked started yet
         r.mark_started(100);

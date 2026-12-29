@@ -1,7 +1,7 @@
 //! Cliente do Metro e do CDP (anticorruption layer). Único lugar que fala HTTP com o
 //! Metro e JSON do Chrome DevTools Protocol; o resto do app vê só as portas de `application`.
 use super::application::{CdpCallError, CdpChannel, CdpConnection, CdpConnectionError, CdpEvent, MetroGateway};
-use super::domain::{DebuggerUrl, MetroTarget};
+use super::domain::{DebuggerUrl, METRO_HOST, MetroPort, MetroTarget};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -16,9 +16,6 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-/// Where Metro listens by default, for React Native CLI and Expo alike (SPEC-0001 section 7).
-pub const METRO_HOST: &str = "localhost";
-pub const METRO_PORT: u16 = 8081;
 const LIST_TIMEOUT: Duration = Duration::from_secs(2);
 /// `/json/list` is a few KiB; anything past this is not Metro.
 const MAX_LIST_BYTES: usize = 4 << 20;
@@ -247,27 +244,26 @@ impl CdpConnection for CdpClient {
     }
 }
 
-/// Metro's inspector proxy on `host:port`.
+/// Metro's inspector proxy on `host`, at the port the session service asks for.
 pub struct MetroClient {
+    /// [`METRO_HOST`]; tests point it at `127.0.0.1`.
     pub host: String,
-    pub port: u16,
     /// Observes every outgoing CDP method (tests).
     pub on_method: Option<MethodObserver>,
 }
 
 impl Default for MetroClient {
     fn default() -> Self {
-        Self { host: METRO_HOST.into(), port: METRO_PORT, on_method: None }
+        Self { host: METRO_HOST.into(), on_method: None }
     }
 }
 
 impl MetroClient {
     /// `GET /json/list` over plain HTTP/1.0: a local request, no client library needed.
-    async fn list(&self) -> Result<Value, String> {
-        let mut stream =
-            tokio::net::TcpStream::connect((self.host.as_str(), self.port)).await.map_err(|e| e.to_string())?;
+    async fn list(&self, port: u16) -> Result<Value, String> {
+        let mut stream = tokio::net::TcpStream::connect((self.host.as_str(), port)).await.map_err(|e| e.to_string())?;
         let request =
-            format!("GET /json/list HTTP/1.0\r\nHost: {}:{}\r\nAccept: application/json\r\n\r\n", self.host, self.port);
+            format!("GET /json/list HTTP/1.0\r\nHost: {}:{port}\r\nAccept: application/json\r\n\r\n", self.host);
         stream.write_all(request.as_bytes()).await.map_err(|e| e.to_string())?;
         let mut raw = Vec::new();
         (&mut stream).take(MAX_LIST_BYTES as u64).read_to_end(&mut raw).await.map_err(|e| e.to_string())?;
@@ -278,9 +274,10 @@ impl MetroClient {
 
 #[async_trait]
 impl MetroGateway for MetroClient {
-    async fn targets(&self) -> Result<Vec<MetroTarget>, String> {
-        let list =
-            tokio::time::timeout(LIST_TIMEOUT, self.list()).await.map_err(|_| "tempo esgotado".to_string())??;
+    async fn targets(&self, port: MetroPort) -> Result<Vec<MetroTarget>, String> {
+        let list = tokio::time::timeout(LIST_TIMEOUT, self.list(port.get()))
+            .await
+            .map_err(|_| "tempo esgotado".to_string())??;
         Ok(parse_targets(&list))
     }
 

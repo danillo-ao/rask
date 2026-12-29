@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 use futures_util::{SinkExt, StreamExt};
 use rask::contexts::session::application::{SessionService, SessionStatus};
+use rask::contexts::session::domain::MetroPort;
 use rask::contexts::session::infrastructure::{MethodObserver, MetroClient};
 use rask::shared_kernel::{EventBus, SessionId};
 use serde_json::{Value, json};
@@ -74,9 +75,13 @@ impl FakeMetro {
         self.state.lock().unwrap().pages = pages;
     }
 
-    /// A gateway pointed at this Metro.
+    /// A gateway pointed at loopback, where this Metro listens on [`Self::metro_port`].
     pub fn client(&self, on_method: Option<MethodObserver>) -> MetroClient {
-        MetroClient { host: "127.0.0.1".into(), port: self.port, on_method }
+        MetroClient { host: "127.0.0.1".into(), on_method }
+    }
+
+    pub fn metro_port(&self) -> MetroPort {
+        MetroPort::new(self.port).expect("a bound port is never 0")
     }
 
     pub fn push_event(&self, method: &str, params: Value) {
@@ -193,7 +198,13 @@ fn answer(st: &Mutex<MetroState>, method: &str, params: &Value) -> Result<Value,
 
 /// Sessions read from `metro` every 20 ms; not started, so the caller's subscribers come first.
 pub fn sessions(metro: &FakeMetro, bus: &EventBus) -> Arc<SessionService> {
-    SessionService::new(Arc::new(metro.client(None)), bus.clone(), Duration::from_secs(5), Duration::from_millis(20))
+    SessionService::new(
+        Arc::new(metro.client(None)),
+        bus.clone(),
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        metro.metro_port(),
+    )
 }
 
 /// Lists one page, starts `sessions` and waits until it is connected; returns its id.

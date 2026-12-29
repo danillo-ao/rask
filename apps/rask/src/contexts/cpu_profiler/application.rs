@@ -94,11 +94,32 @@ pub struct CpuProfilerService {
     bus: EventBus,
     max_recording: Duration,
     cpus: Mutex<HashMap<SessionId, Cpu>>,
+    /// The period each new session starts with (SPEC-0047); sessions already open keep theirs.
+    default_period: Mutex<SamplingPeriod>,
 }
 
 impl CpuProfilerService {
-    pub fn new(gateway: Arc<dyn CpuGateway>, bus: EventBus, max_recording: Duration) -> Arc<Self> {
-        Arc::new(Self { gateway, bus, max_recording, cpus: Mutex::default() })
+    pub fn new(
+        gateway: Arc<dyn CpuGateway>,
+        bus: EventBus,
+        max_recording: Duration,
+        default_period: SamplingPeriod,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            gateway,
+            bus,
+            max_recording,
+            cpus: Mutex::default(),
+            default_period: Mutex::new(default_period),
+        })
+    }
+
+    pub fn default_period(&self) -> SamplingPeriod {
+        *self.default_period.lock().expect("cpu default poisoned")
+    }
+
+    pub fn set_default_period(&self, period: SamplingPeriod) {
+        *self.default_period.lock().expect("cpu default poisoned") = period;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Cpu>> {
@@ -128,6 +149,7 @@ impl CpuProfilerService {
     }
 
     fn on_connected(&self, id: &SessionId) {
+        let period = self.default_period();
         let mut cpus = self.lock();
         if cpus.contains_key(id) {
             return;
@@ -135,7 +157,7 @@ impl CpuProfilerService {
         cpus.insert(
             id.clone(),
             Cpu {
-                recording: CpuRecording::new(id.clone()),
+                recording: CpuRecording::new(id.clone(), period),
                 connected: true,
                 generation: 0,
                 since: None,
