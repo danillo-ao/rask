@@ -144,7 +144,7 @@ make setup
 | `make test` | Testes do app (unitários e de integração contra um Metro falso) |
 | `make check` | `clippy` e testes |
 | `make dmg` | Gera `apps/rask/target/dist/Rask-<versão>.dmg` (assina se `RASK_SIGN_IDENTITY` estiver definido) |
-| `make release` | Gera o `.dmg`, cria a tag `v<versão>` e publica a release com o `gh` |
+| `make release` | Gera o `.dmg` assinado e notarizado (exige `RASK_SIGN_IDENTITY` e `RASK_NOTARY_PROFILE`), cria a tag `v<versão>` e publica a release com o `gh` |
 
 `make help` lista todos os comandos.
 

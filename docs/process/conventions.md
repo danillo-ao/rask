@@ -67,6 +67,6 @@ A release é feita localmente com `make release` (`scripts/release.sh`), sem CI:
 
 1. Suba a versão em `apps/rask/Cargo.toml` e rode `cargo check` em `apps/rask` para atualizar o `Cargo.lock`. Faça o merge na `main`.
 2. Faça a conferência manual contra um app React Native rodando de verdade (seção Testes).
-3. Na `main` limpa e igual a `origin/main`, com `gh auth login` feito, rode `make release`. Para assinar e notarizar o `.dmg` ([ADR-0005](../adr/0005-distribuicao-sem-app-sandbox.md)), defina antes `RASK_SIGN_IDENTITY` e `RASK_NOTARY_PROFILE`.
+3. Na `main` limpa e igual a `origin/main`, com `gh auth login` feito, rode `make release` com `RASK_SIGN_IDENTITY` e `RASK_NOTARY_PROFILE` definidos: toda release sai assinada com Developer ID e notarizada ([ADR-0005](../adr/0005-distribuicao-sem-app-sandbox.md), [ADR-0017](../adr/0017-release-so-assinada-e-notarizada.md)).
 
-O script gera o instalável `Rask-<versão>.dmg` em `apps/rask/target/dist/`, cria e envia a tag anotada `v<versão>` e publica a release no GitHub com o `.dmg` e notas a partir dos commits. Com a release publicada, aponta o link de download do `README.md` para ela, commita e envia para a `main`. Ele para sem criar nada se a tag já existir ou se a árvore não estiver limpa antes ou depois da build.
+O script gera o instalável `Rask-<versão>.dmg` em `apps/rask/target/dist/`, cria e envia a tag anotada `v<versão>` e publica a release no GitHub com o `.dmg` e notas a partir dos commits. Com a release publicada, aponta o link de download do `README.md` para ela, commita e envia para a `main`. Ele para sem criar nada se faltar uma das duas variáveis, se a tag já existir ou se a árvore não estiver limpa antes ou depois da build.

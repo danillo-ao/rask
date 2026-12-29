@@ -3,11 +3,15 @@
 # publishes a GitHub release with the .dmg (gh); then commits and pushes to main the README's
 # download link pointing at that release.
 # <version> comes from apps/rask/Cargo.toml.
-# Signing/notarization follow build-dmg.sh (RASK_SIGN_IDENTITY, RASK_NOTARY_PROFILE).
+# Refuses to run without RASK_SIGN_IDENTITY and RASK_NOTARY_PROFILE (ADR-0017): an unsigned
+# release would break self-update for every user of a signed version (ADR-0013).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 die() { echo "release: $*" >&2; exit 1; }
+
+[[ -n "${RASK_SIGN_IDENTITY:-}" && -n "${RASK_NOTARY_PROFILE:-}" ]] ||
+  die "defina RASK_SIGN_IDENTITY e RASK_NOTARY_PROFILE: toda release sai assinada e notarizada (ADR-0017)"
 
 version=$(cd apps/rask && cargo pkgid | sed 's/.*[#@]//')
 tag=v$version
@@ -18,7 +22,6 @@ git fetch --quiet --tags origin main
 [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] || die "a main local difere de origin/main"
 if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then die "a tag $tag já existe"; fi
 gh auth status >/dev/null 2>&1 || die "gh não está autenticado (rode gh auth login)"
-[[ -n "${RASK_SIGN_IDENTITY:-}" ]] || echo "release: aviso: RASK_SIGN_IDENTITY vazio, o .dmg sai sem assinatura (ADR-0005)" >&2
 
 make dmg
 # The tag must name exactly the source that was built (a version bump can rewrite Cargo.lock).
