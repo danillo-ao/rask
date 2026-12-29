@@ -48,7 +48,10 @@ Glossário único do projeto. Docs, specs, código, interface e conversas usam e
 | Evento de GC | `GcEvent` | Memory | Uma coleta de lixo forçada pelo usuário. |
 | Modo do menu lateral | `SidebarMode` | Session | Se o menu lateral mostra rótulos e cartões dos apps (`Expanded`) ou só ícones (`Collapsed`) ([SPEC-0039](../../specs/SPEC-0039-collapsible-sidebar.md)). |
 | Seletor de apps | `AppPicker` | Session | Lista flutuante, aberta pelo cartão do app ativo no rodapé do menu lateral, onde o usuário escolhe a sessão ativa ou remove uma sessão encerrada ([SPEC-0040](../../specs/SPEC-0040-floating-app-picker.md)). |
+| Configurações | `Tab::Settings` | Session | Destino da navegação que reúne as escolhas do usuário sobre o Rask, gravadas em `preferences.json` ([SPEC-0044](../../specs/SPEC-0044-settings-tab-and-metro-port.md)). |
+| Porta do Metro | `MetroPort` | Session | Porta TCP de `localhost` em que o Rask procura o Metro; 8081 até o usuário escolher outra ([SPEC-0044](../../specs/SPEC-0044-settings-tab-and-metro-port.md)). |
 | Versão do Rask | `AppVersion` | Update | Versão `MAJOR.MINOR.PATCH` do Rask, igual à do `Cargo.toml` e à tag `v<versão>` da release ([SPEC-0035](../../specs/SPEC-0035-about-and-self-update.md)). |
 | Release publicada | `PublishedRelease` | Update | A release mais recente do repositório do Rask no GitHub: versão, URL do `Rask-<versão>.dmg` e o SHA-256 desse anexo. |
 | Atualização | `Update` | Update | Estado da busca e da instalação de uma versão nova durante uma execução do Rask. |
+| Modo de atualização | `UpdateMode` | Update | Quando o Rask busca e instala versões novas: `Automatic`, `AskFirst` ou `Manual` ([SPEC-0045](../../specs/SPEC-0045-update-mode.md)). |
 | Controle de execução | — | Session | Pause, resume, step, breakpoints e reload. **Exclusivo do debugger do desenvolvedor.** O Rask nunca o exerce. |
