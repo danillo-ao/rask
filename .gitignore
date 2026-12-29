@@ -1,1 +1,19 @@
-/target/
+# Build do Cargo (apps/rask/target, inclusive o .app e o .dmg em target/dist)
+target/
+
+# Backups do rustfmt
+**/*.rs.bk
+
+# macOS
+.DS_Store
+
+# Editores
+.idea/
+.vscode/
+*.swp
+
+# Claude Code: permissões e ajustes locais de cada dev
+.claude/settings.local.json
+
+# Temporário do scripts/release.sh, se ele parar no meio
+README.md.tmp
