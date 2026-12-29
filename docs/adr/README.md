@@ -23,5 +23,6 @@ Formato do arquivo: `docs/adr/NNNN-slug.md`, com as seções Contexto, Decisão,
 | [0014](0014-descoberta-pelo-metro-e-cdp-do-hermes.md) | Descoberta pelo Metro e CDP do Hermes | Aceita |
 | [0015](0015-conexao-exclusiva-com-confirmacao.md) | Conexão exclusiva, com confirmação, a apps de um debugger só | Aceita |
 | [0016](0016-gancho-de-xmlhttprequest.md) | Gancho de XMLHttpRequest quando o app não tem o domínio Network | Aceita |
+| [0017](0017-release-so-assinada-e-notarizada.md) | Release só sai assinada e notarizada | Aceita |
 
 Os números 0002 a 0004 eram decisões só do Flask (stack Flutter, descoberta pelo DAP e bridge do VS Code) e não existem no Rask; os demais mantêm o número que tinham lá.
