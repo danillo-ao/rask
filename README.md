@@ -31,7 +31,7 @@ Baixe a versão mais recente na [página de Releases](../../releases/latest).
 
 | Arquivo | O que é | Versão mais recente |
 | --- | --- | --- |
-| `Rask-<versão>.dmg` | O app Rask para macOS 12 ou mais novo, em Apple Silicon | [Rask-0.1.0.dmg](../../releases/download/v0.1.0/Rask-0.1.0.dmg) |
+| `Rask-<versão>.dmg` | O app Rask para macOS 12 ou mais novo, em Apple Silicon | [Rask-0.1.1.dmg](../../releases/download/v0.1.1/Rask-0.1.1.dmg) |
 
 1. Abra o `.dmg` e arraste o **Rask** para **Aplicações**.
 2. Se o macOS disser que o Rask não pode ser aberto porque o desenvolvedor não foi verificado (release sem assinatura), abra **Ajustes do Sistema → Privacidade e Segurança** e clique em **Abrir mesmo assim**.
